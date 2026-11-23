@@ -32,31 +32,28 @@ package dingo
 // stale reference to n.db/n.ledgerState — see the Phase 2 design notes):
 // n.eventBus, n.chainSelector (holds only a one-time
 // SecurityParam snapshot and closures over n). n.ouroboros has one
-// deliberate, narrow exception to "left running": its background Leios
-// endorser-block persistence writer is paused (not merely left alone) by
+// deliberate, narrow exception to "left running": its Leios endorser-block
+// persistence is paused (not merely left alone) by
 // quiesceForLiveLifecycleOp, since — unlike everything else on
-// n.ouroboros — that writer directly calls Database.SetLeiosEB on
-// whatever n.ouroboros's ledger state currently resolves to, on its own
-// timer, entirely independent of the request/response flow every other
-// part of n.ouroboros only reacts to. Left unpaused, a write already queued
-// before quiesce began could still be draining when the database closes
-// out from under it, or could still be sitting queued when LedgerState is
-// reassigned post-reinit, silently writing pre-operation data into the
-// freshly restored/truncated store.
+// n.ouroboros — persistence directly calls Database.SetLeiosEB on
+// whatever n.ouroboros's ledger state currently resolves to, and its
+// retention GC deletes from it on its own schedule. Left unpaused, a write
+// that began before quiesce could still be running when the database closes
+// out from under it, and endorser blocks cached as already written would
+// never be written to the freshly restored/truncated store.
 //
 // Everything else that depends on n.db or n.ledgerState — chainManager,
 // ledgerState, mempool, chainsyncState, peerGov, connManager, the
 // background managers, the optional API servers, and the block-producer
-// path — is stopped, discarded, and rebuilt from scratch, mirroring (by
-// necessity duplicating, since Run() itself is intentionally left
-// unmodified) the equivalent construction in node.go's Run(). n.ouroboros
-// is rebuilt along with them: it takes its dependencies at construction and
-// never reassigns them, so reinitializeNetworkingCore closes the outgoing
-// instance (releasing its Prometheus collectors and EventBus subscriptions,
-// both of which sit on registries that outlive it) and constructs a
-// replacement from the retained n.ouroborosConfig. Callbacks the node handed
-// to other components resolve n.ouroboros when they fire rather than binding
-// an instance, so they follow the replacement automatically.
+// path — is stopped, discarded, and rebuilt from shared component factories
+// also used by Run(). n.ouroboros is rebuilt along with them: it takes its
+// dependencies at construction and never reassigns them, so
+// reinitializeNetworkingCore closes the outgoing instance (releasing its
+// Prometheus collectors and EventBus subscriptions, both of which sit on
+// registries that outlive it) and constructs a replacement from the retained
+// n.ouroborosConfig. Callbacks the node handed to other components resolve
+// n.ouroboros when they fire rather than binding an instance, so they follow
+// the replacement automatically.
 
 import (
 	"context"
@@ -69,11 +66,14 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/api/blockfrost"
+	"github.com/blinklabs-io/dingo/api/kupo"
+	"github.com/blinklabs-io/dingo/api/mcp"
 	"github.com/blinklabs-io/dingo/api/mesh"
 	"github.com/blinklabs-io/dingo/api/utxorpc"
 	"github.com/blinklabs-io/dingo/bark"
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/chainsync"
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/lifecycle"
@@ -81,30 +81,27 @@ import (
 	"github.com/blinklabs-io/dingo/database/nodesettings"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/committeeauth"
 	"github.com/blinklabs-io/dingo/internal/dblifecycle"
 	"github.com/blinklabs-io/dingo/internal/fsyncdir"
-	"github.com/blinklabs-io/dingo/internal/historyexpiry"
-	"github.com/blinklabs-io/dingo/internal/node/ledgerpeers"
 	"github.com/blinklabs-io/dingo/internal/offchainmetadata"
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
+	"github.com/blinklabs-io/dingo/internal/storageadopt"
 	dingoversion "github.com/blinklabs-io/dingo/internal/version"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/leios"
-	"github.com/blinklabs-io/dingo/ledger/snapshot"
 	"github.com/blinklabs-io/dingo/mempool"
 	midnightindexer "github.com/blinklabs-io/dingo/midnight/indexer"
 	midnightserver "github.com/blinklabs-io/dingo/midnight/server"
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
-	"github.com/blinklabs-io/dingo/peergov"
 	"github.com/blinklabs-io/dingo/plugin"
-	ouroboros "github.com/blinklabs-io/gouroboros"
 )
 
 // quiesceForLiveLifecycleOp stops every subsystem that touches storage, or
 // holds a direct (non-self-healing) reference to n.db/n.ledgerState, in
 // preparation for closing the database out from under this running node.
 // It does not touch n.eventBus, n.chainSelector, or n.ctx. It does touch
-// n.ouroboros exactly once, to pause its Leios persistence writer — see
+// n.ouroboros exactly once, to pause its Leios persistence — see
 // this file's top doc comment for why that one piece of n.ouroboros can't
 // simply be left running like everything else on it.
 // namedStop pairs a component's Stop with the name quiesce reports it under.
@@ -116,25 +113,77 @@ type namedStop struct {
 // quiesceComponentStops is every component quiesceForLiveLifecycleOp stops
 // whose own Stop cancels a context and then waits on a sync.WaitGroup with no
 // deadline of its own. Each is therefore bounded by stopWithDeadline rather
-// than called directly.
+// than called directly. shutdown() stops the same set in its phase 1 (see
+// shutdownPhase1ComponentStops), so a component added here is bounded there
+// too.
 //
 // Ordering is preserved from the inline calls it replaced: the Leios pipeline
 // manager stops before the vote manager because it consumes that manager's
 // EbQuorumEvent, matching the dependency order Run()'s startup-failure cleanup
-// stack already uses (see node.go). The database lifecycle manager stops last,
-// as it did inline, after the koios parity observer.
+// stack already uses (see node.go). The database lifecycle manager stops after
+// the koios parity observer, as it did inline, and the planner statistics
+// manager stops last.
 func (n *Node) quiesceComponentStops() []namedStop {
 	var stops []namedStop
+	stops = append(stops, namedStop{
+		name: "legacy SQL UTxO row cleanup",
+		stop: n.stopUtxoMigrationCleanup,
+	})
+	// First: a Mithril run holds network ingest, pauses chain ingest and
+	// applies blocks to the ledger about to be closed.
+	if n.mithrilCoordinator != nil {
+		stops = append(stops, namedStop{
+			name: "mithril catch-up",
+			stop: func() error { n.abortMithrilRun(); return nil },
+		})
+	}
+	// The DMQ stack keeps serving, so its stake lookups are detached from the
+	// ledger state about to be closed. Detaching waits for a lookup in flight,
+	// which reads storage without a context of its own.
+	if n.dmqStake.attached() {
+		stops = append(stops, namedStop{
+			name: "dmq stake lookups",
+			stop: func() error { n.dmqStake.setLedgerState(nil); return nil },
+		})
+	}
+	// The other pools first: each stops its own forger, agent client,
+	// election and keys, in the order the first pool's stops below use.
+	if n.multiPool.arbiter != nil {
+		stops = append(stops, namedStop{
+			name: "other block producer pools",
+			stop: n.stopPoolProducers,
+		})
+	}
 	if n.blockForger != nil {
 		stops = append(stops, namedStop{
 			name: "block forger",
 			stop: func() error { n.blockForger.Stop(); return nil },
 		})
 	}
+	if n.kesAgentClient != nil {
+		stops = append(stops, namedStop{
+			name: "kes agent client",
+			stop: func() error { n.closeKESAgentClient(); return nil },
+		})
+	}
 	if n.leaderElection != nil {
 		stops = append(stops, namedStop{
 			name: "leader election",
 			stop: n.leaderElection.Stop,
+		})
+	}
+	// After the forger, the agent client and the election: they all read or
+	// install key material, which this wipes.
+	if n.blockProducerCreds.Load() != nil {
+		stops = append(stops, namedStop{
+			name: "block producer credentials",
+			stop: func() error { n.closeBlockProducerCredentials(); return nil },
+		})
+	}
+	if n.leiosAdaptiveEb != nil {
+		stops = append(stops, namedStop{
+			name: "leios adaptive endorsements",
+			stop: n.leiosAdaptiveEb.Stop,
 		})
 	}
 	if n.leiosPipelineManager != nil {
@@ -146,7 +195,19 @@ func (n *Node) quiesceComponentStops() []namedStop {
 	if n.leiosVoteManager != nil {
 		stops = append(stops, namedStop{
 			name: "leios vote manager",
-			stop: n.leiosVoteManager.Stop,
+			stop: func() error {
+				// Clearing the pointer first stops new loads from seeing a
+				// manager tied to the old ledger: a certificate callback
+				// that loads after this sees nil and retries the block.
+				// A callback that already loaded the manager may still run
+				// ValidateDijkstraCertificate during or after Stop. That
+				// is safe: the old ledger and database stay open until
+				// LedgerState.Close drains block processing, and a stopped
+				// manager's committee waiter returns ErrVoteManagerStopped,
+				// which the ledger retries rather than rejecting.
+				n.leiosCertificateVerifier.Store(nil)
+				return n.leiosVoteManager.Stop()
+			},
 		})
 	}
 	if n.snapshotMgr != nil {
@@ -159,6 +220,18 @@ func (n *Node) quiesceComponentStops() []namedStop {
 		stops = append(stops, namedStop{
 			name: "database lifecycle manager",
 			stop: n.dbLifecycleMgr.Stop,
+		})
+	}
+	if n.plannerStatsMgr != nil {
+		stops = append(stops, namedStop{
+			name: "planner statistics manager",
+			stop: n.plannerStatsMgr.Stop,
+		})
+	}
+	if n.indexerPlannerStatsMgr != nil {
+		stops = append(stops, namedStop{
+			name: "IndexerDB planner statistics manager",
+			stop: n.indexerPlannerStatsMgr.Stop,
 		})
 	}
 	return stops
@@ -182,22 +255,17 @@ var componentStopsForQuiesce = (*Node).quiesceComponentStops
 // decision.
 //
 // An unfinished wait escalates to errStorageDrainUnconfirmed rather than being
-// reported as an ordinary failure, matching connManager.Stop, the leios
-// persist writer's drain, and the storage providers below. The distinction is
-// what the caller does next: a component that reports a failure has stopped,
-// while one that never returned may still be reading or writing n.db, so
-// Restore/Truncate must abandon the operation and force a supervised restart
-// instead of reopening storage underneath it.
+// reported as an ordinary failure, matching connManager.Stop, the Leios
+// persistence/GC worker drain, and the storage providers below. The
+// distinction is what the caller does next: a component reporting a failure
+// has stopped. A stop that has not returned may still be reading or writing
+// n.db. Restore/Truncate must abandon the operation and force a supervised
+// restart instead of reopening storage underneath it.
 //
 // The abandoned goroutine is deliberately left running. It cannot be
 // interrupted from here, and the escalation brings the process down anyway, so
 // leaking it for that window is strictly safer than proceeding to close the
 // database it may still be using.
-//
-// The caller's context deliberately does not shorten this wait. Cancelling a
-// restore should not escalate a component that would have stopped cleanly into
-// a supervised restart, and a cancelled context is no reason to abandon a stop
-// mid-flight: the deadline alone decides, so the wait is bounded either way.
 func stopWithDeadline(
 	d time.Duration,
 	name string,
@@ -225,6 +293,24 @@ func stopWithDeadline(
 
 func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 	var err error
+	// A caller cancellation stops the requested mutation, but teardown still
+	// gets its own bounded chance to remove every storage user safely.
+	ctx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		n.configuredShutdownTimeout(),
+	)
+	defer cancel()
+	drainSubscription := func(topic event.EventType, id *event.EventSubscriberId) {
+		if *id == 0 {
+			return
+		}
+		if stopErr := n.eventBus.UnsubscribeAndWaitContext(ctx, topic, *id); stopErr != nil {
+			err = errors.Join(err, errStorageDrainUnconfirmed,
+				fmt.Errorf("%s subscription shutdown: %w", topic, stopErr))
+			return
+		}
+		*id = 0
+	}
 
 	// Every component whose Stop cancels its own context and then waits on a
 	// WaitGroup with no deadline of its own is bounded here -- see
@@ -237,10 +323,24 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 	// visible in one place and testable as a set: quiesceComponentStops is
 	// what a quiesce-level test asserts against, and a call site that went
 	// back to a direct Stop would drop out of it.
-	stopTimeout := n.configuredShutdownTimeout()
+	deadline, _ := ctx.Deadline()
 	for _, cs := range componentStopsForQuiesce(n) {
+		if cs.name == "block producer credentials" &&
+			errors.Is(err, errStorageDrainUnconfirmed) {
+			continue
+		}
 		if stopErr := stopWithDeadline(
-			stopTimeout, cs.name, cs.stop,
+			max(time.Until(deadline), 0), cs.name, cs.stop,
+		); stopErr != nil {
+			err = errors.Join(err, stopErr)
+		}
+	}
+	// The writer reads the ledger database and writes the IndexerDB, so it
+	// stops before either closes and its ledger.tip subscription goes with it.
+	if n.indexerWriter != nil {
+		if stopErr := stopWithDeadline(
+			max(time.Until(deadline), 0), "indexer writer",
+			func() error { return n.stopIndexerWriter(ctx) },
 		); stopErr != nil {
 			err = errors.Join(err, stopErr)
 		}
@@ -263,7 +363,7 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 		n.poolRelayProvider.Close()
 		n.poolRelayProvider = nil
 	}
-	// The Koios parity observer (dingo #3098) reads Dingo's committed reward
+	// The Koios parity observer reads Dingo's committed reward
 	// state through a RewardParitySource backed directly by n.db, the same
 	// way snapshotMgr above does -- it must be fully stopped (Observer.Stop
 	// blocks until its background goroutine has actually exited) and its
@@ -289,17 +389,9 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 		}
 		n.koiosParityObserver = nil
 	}
-	if n.koiosParitySubId != 0 {
-		n.eventBus.UnsubscribeAndWait(
-			event.EpochTransitionEventType,
-			n.koiosParitySubId,
-		)
-		n.koiosParitySubId = 0
-	}
-	// utxorpc/blockfrost/mesh are API-capability plugin providers with no
-	// service kept on Node (see node.go's Run()) -- StopCapability is a
-	// no-op if the capability was never resolved (e.g. non-API storage
-	// mode or a zero configured port).
+	drainSubscription(event.EpochTransitionEventType, &n.koiosParitySubId)
+	// API services, including MCP in either storage mode, are owned by the
+	// plugin host. Unresolved capabilities need no shutdown.
 	if n.pluginHost != nil {
 		if stopErr := n.pluginHost.StopCapability(
 			ctx, plugin.CapabilityAPIUtxorpc,
@@ -321,11 +413,30 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 			)
 		}
 	}
+	if n.blockPromoter != nil {
+		if stopErr := n.blockPromoter.Stop(ctx); stopErr != nil {
+			err = errors.Join(
+				err,
+				fmt.Errorf("block promotion shutdown: %w", stopErr),
+			)
+		}
+	}
 	if n.historyExpiry != nil {
 		if stopErr := n.historyExpiry.Stop(ctx); stopErr != nil {
 			err = errors.Join(
 				err,
 				fmt.Errorf("history expiry shutdown: %w", stopErr),
+			)
+		}
+	}
+	if n.committeeAuthSync != nil {
+		if stopErr := n.committeeAuthSync.Stop(ctx); stopErr != nil {
+			err = errors.Join(
+				err,
+				fmt.Errorf(
+					"committee auth immutable slot sync shutdown: %w",
+					stopErr,
+				),
 			)
 		}
 	}
@@ -339,11 +450,27 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 			)
 		}
 		if stopErr := n.pluginHost.StopCapability(
+			ctx, plugin.CapabilityAPIKupo,
+		); stopErr != nil {
+			err = errors.Join(
+				err,
+				fmt.Errorf("kupo API shutdown: %w", stopErr),
+			)
+		}
+		if stopErr := n.pluginHost.StopCapability(
 			ctx, plugin.CapabilityAPIMesh,
 		); stopErr != nil {
 			err = errors.Join(
 				err,
 				fmt.Errorf("mesh API shutdown: %w", stopErr),
+			)
+		}
+		if stopErr := n.pluginHost.StopCapability(
+			ctx, plugin.CapabilityAPIMcp,
+		); stopErr != nil {
+			err = errors.Join(
+				err,
+				fmt.Errorf("mcp API shutdown: %w", stopErr),
 			)
 		}
 	}
@@ -368,14 +495,13 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 		// rather than restarting an instance bound to the closed store.
 		n.tokenRegistrySync = nil
 	}
-	// midnightIndexer and chainManager/chainsyncState have no corresponding
-	// stop call in node_shutdown.go's shutdown() — production shutdown
-	// relies on process exit to clean them up. That's not available here
-	// since the process keeps running, so midnightIndexer is stopped
-	// explicitly; chainManager/chainsyncState have no Stop method at all
-	// and are simply discarded/replaced in reinitializeStorage.
+	// The indexer must drain before storage replacement. Chain manager and
+	// chainsync state have no Stop method and are replaced during reinitialization.
 	if n.midnightIndexer != nil {
-		n.midnightIndexer.Stop()
+		if stopErr := n.midnightIndexer.Stop(ctx); stopErr != nil {
+			err = errors.Join(err, errStorageDrainUnconfirmed,
+				fmt.Errorf("midnight indexer shutdown: %w", stopErr))
+		}
 	}
 	// mempool is a plugin-capability provider with no Stop method of its
 	// own (see node.go's Run()) -- it is stopped/discarded via the host.
@@ -389,20 +515,8 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 	n.mempool = nil
 	if n.connManager != nil {
 		if stopErr := n.connManager.Stop(ctx); stopErr != nil {
-			// errStorageDrainUnconfirmed, not a bare join: connManager.Stop
-			// returning an error means its own bounded wait (connection
-			// close, then goroutineWg) gave up before confirming every
-			// connection/listener goroutine actually exited -- exactly the
-			// precondition PauseLeiosPersistWriterForLiveLifecycleOp below
-			// depends on ("no more inbound Leios fetch traffic") to safely
-			// reset the persist writer's start-once guard. Escalating here,
-			// the same way an unconfirmed leios persist drain itself does,
-			// means Restore/Truncate call n.cancel() for a full supervised
-			// restart instead of reinitializeAndResume -- so a straggling
-			// connection's Leios fetch racing that reset (see
-			// PauseLeiosPersistWriterForLiveLifecycleOp's doc comment) can
-			// no longer happen: the node never reaches reinitializeAndResume
-			// in that case at all.
+			// Unconfirmed connection shutdown leaves traffic able to write
+			// endorser blocks, so storage replacement requires a full restart.
 			err = errors.Join(
 				err,
 				errStorageDrainUnconfirmed,
@@ -423,20 +537,14 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 	// Unsubscribe only stops future deliveries, so a handler goroutine
 	// already dispatched before this loop runs could still be reading
 	// those fields concurrently with that teardown.
-	if n.chainsyncClientRemoveSubId != 0 {
-		n.eventBus.UnsubscribeAndWait(
-			chainsync.ClientRemoveRequestedEventType,
-			n.chainsyncClientRemoveSubId,
-		)
-		n.chainsyncClientRemoveSubId = 0
-	}
-	if n.connManagerRecycleSubId != 0 {
-		n.eventBus.UnsubscribeAndWait(
-			connmanager.ConnectionRecycleRequestedEventType,
-			n.connManagerRecycleSubId,
-		)
-		n.connManagerRecycleSubId = 0
-	}
+	drainSubscription(
+		chainsync.ClientRemoveRequestedEventType,
+		&n.chainsyncClientRemoveSubId,
+	)
+	drainSubscription(
+		connmanager.ConnectionRecycleRequestedEventType,
+		&n.connManagerRecycleSubId,
+	)
 	// leiosVoteManager is stopped above and rebuilt by initLeiosVoteManager
 	// (called again for a Dijkstra/Leios-enabled node during reinit), which
 	// re-subscribes a fresh handler -- without unsubscribing the old one
@@ -444,33 +552,11 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 	// accumulate one extra permanently-active subscription per live
 	// restore/truncate cycle, and a single emitted vote would be enqueued
 	// (and diffused to peers) once per accumulated subscription.
-	if n.leiosVoteEmittedSubId != 0 {
-		n.eventBus.UnsubscribeAndWait(
-			leios.VoteEmittedEventType,
-			n.leiosVoteEmittedSubId,
-		)
-		n.leiosVoteEmittedSubId = 0
-	}
-	if n.leiosVoteReceivedSubId != 0 {
-		n.eventBus.UnsubscribeAndWait(
-			leios.VoteReceivedEventType,
-			n.leiosVoteReceivedSubId,
-		)
-		n.leiosVoteReceivedSubId = 0
-	}
+	drainSubscription(leios.VoteEmittedEventType, &n.leiosVoteEmittedSubId)
+	drainSubscription(leios.VoteReceivedEventType, &n.leiosVoteReceivedSubId)
 
-	// Last, now that connManager.Stop above has closed every connection —
-	// so no more inbound Leios fetch traffic can call enqueueLeiosPersist
-	// concurrently with the reset this performs (see
-	// PauseLeiosPersistWriterForLiveLifecycleOp's own doc comment for why
-	// that ordering matters, and this file's top doc comment for why
-	// n.ouroboros needs this one exception at all).
-	//
-	// errStorageDrainUnconfirmed, not a bare join: an unconfirmed leios
-	// persist drain means that writer goroutine may still be running
-	// against the about-to-close database, exactly the same danger
-	// errStorageDrainUnconfirmed already makes Restore/Truncate fail
-	// closed on rather than attempt reinitializeAndResume.
+	// Drain persistence while storage is open. An unconfirmed drain requires
+	// a supervised restart because the writer may still access that storage.
 	if n.ouroboros() != nil {
 		if pauseErr := n.ouroboros().PauseLeiosPersistWriterForLiveLifecycleOp(); pauseErr != nil {
 			err = errors.Join(
@@ -479,6 +565,10 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 				fmt.Errorf("leios persist writer pause: %w", pauseErr),
 			)
 		}
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		err = errors.Join(err, errStorageDrainUnconfirmed)
 	}
 
 	return err
@@ -491,7 +581,16 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 	var err error
 
+	// Storage is going away, so the ledger that feeds the readiness probe
+	// stops ticking here and does not resume until the rebuilt one reaches
+	// its first tick. Drop the last reported tip gap rather than let
+	// /readyz keep answering 200 from it for the length of the rebuild.
+	n.health.forgetTipGap()
+
 	if n.ledgerState != nil {
+		// Withdraw the ledger from the selector's wall-clock hook before
+		// Close tears down the slot clock it reads.
+		n.wallClockLedger.Store(nil)
 		if closeErr := n.ledgerState.Close(); closeErr != nil {
 			// Fail closed: do not nil n.ledgerState, close n.db, or stop
 			// the storage plugins below -- a goroutine this Close call
@@ -505,15 +604,29 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 				fmt.Errorf("ledger state close: %w", closeErr),
 			)
 		}
-		n.ledgerState = nil
+		n.setLedgerState(nil)
+		// The ledger no longer writes to the set. A restore replaces the
+		// data directory the set lives in and a truncate rolls it back
+		// through its own handle; reinitialization opens it again.
+		if closeErr := n.closeUtxoSet(); closeErr != nil {
+			err = errors.Join(
+				err,
+				fmt.Errorf("live UTxO set close: %w", closeErr),
+			)
+		}
 	}
 
 	if n.deferredIndexMaintenanceDone != nil {
 		select {
 		case <-n.deferredIndexMaintenanceDone:
 		case <-ctx.Done():
+			// The maintenance goroutine may still be writing the metadata
+			// store. Durable providers below close to completion whatever
+			// ctx says, so nothing later in this function reports the
+			// drain as unconfirmed on this goroutine's behalf.
 			err = errors.Join(
 				err,
+				errStorageDrainUnconfirmed,
 				fmt.Errorf(
 					"deferred-index maintenance shutdown: %w",
 					ctx.Err(),
@@ -521,6 +634,12 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 			)
 		}
 		n.deferredIndexMaintenanceDone = nil
+	}
+
+	// The IndexerDB reads blocks through the ledger database's blob store, so
+	// it closes first.
+	if closeErr := n.closeIndexerDatabase(); closeErr != nil {
+		err = errors.Join(err, closeErr)
 	}
 
 	if n.db != nil {
@@ -535,8 +654,21 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 	// separately here, or reinitializeCoreStorage's re-resolve of the same
 	// capabilities below would collide with these still-open instances
 	// (e.g. badger's exclusive file lock on the same on-disk directory).
-	// Stopped in reverse of Run()'s resolve order (blob, then metadata).
+	// Stopped in reverse of Run()'s resolve order (blob, metadata, then
+	// immutable).
 	if n.pluginHost != nil {
+		if stopErr := n.pluginHost.StopCapability(
+			ctx, plugin.CapabilityStorageImmutable,
+		); stopErr != nil {
+			if errors.Is(stopErr, context.Canceled) ||
+				errors.Is(stopErr, context.DeadlineExceeded) {
+				stopErr = errors.Join(errStorageDrainUnconfirmed, stopErr)
+			}
+			err = errors.Join(
+				err,
+				fmt.Errorf("immutable storage shutdown: %w", stopErr),
+			)
+		}
 		if stopErr := n.pluginHost.StopCapability(
 			ctx, plugin.CapabilityStorageMetadata,
 		); stopErr != nil {
@@ -567,7 +699,7 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 	// quiesceForLiveLifecycleOp) — they're simply dropped here so
 	// reinitializeStorage starts from a clean slate.
 	n.chainManager = nil
-	n.chainsyncState = nil
+	n.publishChainsyncState(nil)
 
 	// Every component reinitialized below (or, for Truncate, opened
 	// briefly to resolve the target) re-registers its Prometheus
@@ -593,7 +725,17 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 // (LedgerState, Mempool, ChainsyncState, ConnManager, PeerGov) once the new
 // objects exist, exactly like Run()'s late-binding setters do.
 func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
-	deps := n.storageDependencies(n.config.dataDir)
+	// The previous ledger's tip-gap observation must not make readiness look
+	// healthy while Restore or Truncate is rebuilding the core storage.
+	n.health.forgetTipGap()
+	// The live UTxO set was reconciled against the ledger being replaced.
+	// The backfill below must wait for the reconcile that follows the new
+	// ledger's construction, or it reads stake from a set that may trail it.
+	n.utxoSetReconciled = false
+	deps, err := n.storageDependencies(n.config.dataDir)
+	if err != nil {
+		return err
+	}
 	deps.PromRegistry = n.config.promRegistry
 	stores, err := internalplugins.ResolveStorage(
 		ctx, n.pluginHost, n.storageSelections(), deps,
@@ -601,7 +743,7 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to reopen storage: %w", err)
 	}
-	db, err := database.New(n.databaseConfig(), stores)
+	db, err := database.New(ctx, n.databaseConfig(), stores)
 	if db == nil {
 		if err != nil {
 			return fmt.Errorf("failed to reopen database: %w", err)
@@ -620,12 +762,26 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 		)
 		dbNeedsRecovery = true
 	}
+	if !dbNeedsRecovery {
+		if err := n.enforceConsensusDatabaseIdentity(); err != nil {
+			return fmt.Errorf("consensus database compatibility: %w", err)
+		}
+	}
+	// A Mithril run this operation aborted skipped its index rebuild, and a
+	// restored snapshot may have been taken during one: either way the
+	// critical indexes rollback reads can be missing behind the marker.
+	if err := n.repairCriticalIndexesBeforeIngest(ctx); err != nil {
+		return err
+	}
 
-	cm, err := chain.NewManager(n.db, n.eventBus, n.config.promRegistry)
+	cm, err := chain.NewManager(ctx, n.db, n.eventBus, n.config.promRegistry)
 	if err != nil {
 		return fmt.Errorf("failed to reload chain manager: %w", err)
 	}
 	n.chainManager = cm
+	if err := n.openUtxoSet(); err != nil {
+		return err
+	}
 	// The contextcheck exemption below covers ledgerStateConfig's
 	// EndorserBlockFetcher callback: it is driven by the ledger's own later
 	// call and receives that call's fetch context. The closure only defers
@@ -637,7 +793,8 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to reload state database: %w", err)
 	}
-	n.ledgerState = state
+	n.setLedgerState(state)
+	n.dmqStake.setLedgerState(state)
 	// n.ouroboros is rewired in one place, once every rebuilt dependency
 	// exists; see the NewOuroboros call in reinitializeNetworkingCore.
 	if err := n.chainManager.SetLedger(n.ledgerState); err != nil {
@@ -649,8 +806,10 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 
 	if n.config.barkBaseUrl != "" {
 		barkBlobStore, err := bark.NewBarkBlobStore(bark.BlobStoreBarkConfig{
-			BaseUrl:                   n.config.barkBaseUrl,
-			BlockDownloadAllowedHosts: n.config.barkBlockDownloadHosts,
+			BaseUrl:                            n.config.barkBaseUrl,
+			BlockDownloadAllowedHosts:          n.config.barkBlockDownloadHosts,
+			BlockDownloadAllowPrivateAddresses: n.config.barkBlockDownloadAllowPrivateAddresses,
+			MaxBlockSize:                       state.MaxBlockSize,
 			HTTPClient: &http.Client{
 				Timeout: 30 * time.Second,
 			},
@@ -668,28 +827,46 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 	// Recovery changes both the ledger tip and blob contents. Complete it
 	// before starting background maintenance that reads or prunes either store.
 	if dbNeedsRecovery {
-		if err := n.ledgerState.RecoverCommitTimestampConflict(); err != nil {
+		if err := n.ledgerState.RecoverCommitTimestampConflict(ctx); err != nil {
 			return fmt.Errorf("failed to recover database: %w", err)
+		}
+		if err := n.enforceConsensusDatabaseIdentity(); err != nil {
+			return fmt.Errorf("consensus database compatibility: %w", err)
+		}
+		if err := refuseHistoryExpiryOverImmutable(n.config, n.db); err != nil {
+			return err
+		}
+		if err := n.enforceRecoveredNodeSettings(ctx); err != nil {
+			return err
 		}
 	}
 
+	if err := refuseHistoryExpiryOverImmutable(n.config, n.db); err != nil {
+		return err
+	}
 	if n.config.historyExpiry.Enabled {
-		prunerFreq := n.config.historyExpiry.Frequency
-		if prunerFreq <= 0 {
-			prunerFreq = time.Hour
-		}
-		n.historyExpiry = historyexpiry.NewPruner(historyexpiry.PrunerConfig{
-			LedgerState: n.ledgerState,
-			DB:          n.db,
-			Logger:      n.config.logger,
-			Frequency:   prunerFreq,
-		})
+		n.historyExpiry = n.newHistoryExpiryPruner()
 		if err := n.historyExpiry.Start(n.ctx); err != nil { //nolint:contextcheck
 			return fmt.Errorf("failed to restart history expiry: %w", err)
 		}
 	}
 
-	if err := n.backfillRewardLiveStake(); err != nil {
+	// Unconditional and independent of history expiry: see the matching
+	// comment in node.go's startup path.
+	n.committeeAuthSync = committeeauth.NewSyncer(committeeauth.SyncerConfig{
+		PointAtDepth:     n.ledgerState.Chain().PointAtDepth,
+		SecurityParam:    n.ledgerState.SecurityParam,
+		SetImmutableSlot: n.db.SetCommitteeAuthImmutableSlot,
+		Logger:           n.config.logger,
+	})
+	if err := n.committeeAuthSync.Start(n.ctx); err != nil { //nolint:contextcheck
+		n.config.logger.Warn(
+			"failed to restart committee auth immutable slot sync",
+			"error", err,
+		)
+	}
+
+	if err := n.backfillRewardLiveStake(ctx); err != nil {
 		return err
 	}
 
@@ -700,12 +877,15 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 // storage mode before n.ledgerState.Start, for the same race-avoidance
 // reason Run() creates it before starting the ledger: the synchronous
 // backfill must run while no new blocks can arrive, and the EventBus
-// subscription must exist before any BlockActionApply event can fire.
+// subscription must exist before any BlockActionApply event can fire, including
+// the replay Applies LedgerState.Start publishes for stored unapplied blocks.
+// Startup era history preparation publishes both the epoch cache and applied tip so
+// timestamp conversion uses the persisted tip's forecast horizon.
 func (n *Node) reinitializeMidnightIndexer() error {
-	if !midnightIndexerActive(n.config.storageMode, n.config.midnight) {
+	if !midnightIndexerActive(n.apiStorageMode(), n.config.midnight) {
 		return nil
 	}
-	if err := n.ledgerState.PrepareEpochCacheForStartup(); err != nil {
+	if err := n.prepareEpochCache(n.ctx); err != nil {
 		return fmt.Errorf(
 			"load epoch cache before Midnight indexer restart: %w",
 			err,
@@ -724,7 +904,7 @@ func (n *Node) reinitializeMidnightIndexer() error {
 
 // reinitializeBackgroundManagers rebuilds the stake-snapshot manager and
 // wires both its epoch-boundary hooks (the stake hook and the capture
-// hook), (re)starts the optional Koios parity observer (dingo #3098) if
+// hook), (re)starts the optional Koios parity observer if
 // configured, then starts n.ledgerState -- in that order, matching Run()'s
 // own "hooks configured → observer subscribed → ledger started" sequencing
 // (node.go), so an epoch boundary reached immediately after restart can
@@ -732,57 +912,9 @@ func (n *Node) reinitializeMidnightIndexer() error {
 // subscription exist. It then restarts the database-lifecycle manager and
 // (if enabled) the Leios vote/pipeline managers, matching Run()'s order.
 func (n *Node) reinitializeBackgroundManagers(ctx context.Context) error {
-	n.snapshotMgr = snapshot.NewManager(n.db, n.eventBus, n.config.logger)
-	// Mirror the CIP-0163 reward-account inactivity gate into snapshot
-	// capture so it matches the ledger config that drives account expiry
-	// stamping (see Run()'s identical call in node.go) -- must happen
-	// before CaptureGenesisSnapshot/Start below locks this configuration,
-	// or a live restore/truncate would silently run post-CIP-163 stake
-	// and reward snapshots with pre-CIP behavior even though the operator
-	// has it enabled.
-	if err := n.snapshotMgr.SetDelegatorInactivity(
-		n.config.delegatorInactivityEnabled,
-		n.config.delegatorInactivity,
-	); err != nil {
-		return fmt.Errorf("configuring snapshot manager: %w", err)
+	if err := n.configureSnapshotManager(); err != nil {
+		return err
 	}
-	n.snapshotMgr.SetPromRegistry(n.config.promRegistry)
-	// Mirror the Koios parity observer's enablement into the rebuilt snapshot
-	// manager too (see Run()'s identical call in node.go, dingo #4188), or a
-	// live restore/truncate would silently drop back to CORE mode's 4-epoch
-	// reward_account_output retention even though the observer is enabled.
-	n.snapshotMgr.SetRewardAccountOutputRetentionUnbounded(
-		n.config.koiosParity.Enabled,
-	)
-	// Prune pool snapshots through the deferred-header retention guard, so a
-	// snapshot a queued/deferred header still needs for leader validation is
-	// never pruned out from under it and misread as pool absence, and the
-	// floor selection is atomic with deferred-header admission (issue #3727).
-	// Set before Start; the pin is released automatically as headers resolve.
-	n.snapshotMgr.SetPoolSnapshotRetentionGuard(
-		n.ledgerState.PrunePoolSnapshotsWithRetentionFloor,
-	)
-	// Reinstall both epoch-boundary hooks, in the same order and with the
-	// same bodies as Run() (node.go): the stake hook first, so the
-	// authoritative SNAP-point stake read (after MIR, before POOLREAP/
-	// enactment) is captured via ComputeEpochBoundarySnapshot, then the
-	// capture hook, which stages that snapshot atomically as part of the
-	// same rollover transaction. A live Restore/Truncate must not leave
-	// only the capture hook installed -- without the paired stake hook,
-	// the next epoch boundary would fall back to reconstructing stake
-	// instead of using the SNAP-point capture, producing snapshot/reward
-	// state inconsistent with a normal (non-restored) startup and able to
-	// trip false mismatches in the Koios parity observer/check.
-	n.ledgerState.SetEpochBoundarySnapshotStakeHook(
-		func(txn *database.Txn, evt event.EpochTransitionEvent) error {
-			return n.snapshotMgr.ComputeEpochBoundarySnapshot(n.ctx, txn, evt)
-		},
-	)
-	n.ledgerState.SetEpochBoundarySnapshotHook(
-		func(txn *database.Txn, evt event.EpochTransitionEvent) error {
-			return n.snapshotMgr.CaptureEpochBoundarySnapshot(n.ctx, txn, evt)
-		},
-	)
 
 	// Rebuild the Koios parity observer (if enabled) against the fresh
 	// n.db a live restore/truncate just reinitialized, and resubscribe it to
@@ -797,9 +929,15 @@ func (n *Node) reinitializeBackgroundManagers(ctx context.Context) error {
 		}
 	}
 
+	// The rebuilt database can be at any tip, so the set is reconciled to it
+	// before the ledger applies a block.
+	if err := n.reconcileUtxoSet(ctx); err != nil {
+		return err
+	}
 	if err := n.ledgerState.Start(n.ctx); err != nil { //nolint:contextcheck
 		return fmt.Errorf("failed to restart ledger: %w", err)
 	}
+	n.publishStartedLedgerState()
 
 	if err := n.snapshotMgr.CaptureGenesisSnapshot(ctx); err != nil {
 		if err := n.handleGenesisSnapshotError(err); err != nil {
@@ -810,23 +948,43 @@ func (n *Node) reinitializeBackgroundManagers(ctx context.Context) error {
 		return fmt.Errorf("failed to restart snapshot manager: %w", err)
 	}
 
-	n.dbLifecycleMgr = dblifecycle.NewManager(
-		n.db,
-		n.eventBus,
-		n.config.databaseLifecycle,
-		n.config.pluginSelections[plugin.CapabilityStorageBlob].Provider,
-		n.config.pluginSelections[plugin.CapabilityStorageMetadata].Provider,
-		n.destinationRegistry,
-		n.config.logger,
-	)
+	// The promoter reads the started ledger's immutable point, so it starts
+	// after the ledger has prepared its epoch cache.
+	if n.immutableEnabled() {
+		n.blockPromoter = n.newBlockPromoter()
+		if err := n.blockPromoter.Start(n.ctx); err != nil { //nolint:contextcheck
+			return fmt.Errorf("failed to restart block promotion: %w", err)
+		}
+	}
+
+	n.dbLifecycleMgr = n.newDatabaseLifecycleManager()
 	if err := n.dbLifecycleMgr.Start(n.ctx); err != nil { //nolint:contextcheck
 		return fmt.Errorf(
 			"failed to restart database lifecycle manager: %w",
 			err,
 		)
 	}
+	// The database handle was replaced, so the previous manager's updater is
+	// closed; build a new one rather than restarting it, and run its startup
+	// pass now: the replacement may never have been analyzed, and the epoch
+	// trigger would leave it without statistics until the next rollover.
+	n.runPlannerStatsStartup(ctx)
+	if err := n.startPlannerStatsManager(n.ctx); err != nil { //nolint:contextcheck
+		return fmt.Errorf(
+			"failed to restart planner statistics manager: %w",
+			err,
+		)
+	}
+	if n.indexerDB != nil {
+		if err := n.startIndexerPlannerStatsManager(n.ctx, true); err != nil { //nolint:contextcheck
+			return fmt.Errorf(
+				"failed to restart IndexerDB planner statistics manager: %w",
+				err,
+			)
+		}
+	}
 
-	if n.config.experimentalDijkstraEnabled() {
+	if n.config.leiosRuntimeEnabled() {
 		if err := n.initLeiosVoteManager(n.ctx); err != nil { //nolint:contextcheck
 			return fmt.Errorf(
 				"failed to reinitialize leios vote manager: %w",
@@ -836,6 +994,12 @@ func (n *Node) reinitializeBackgroundManagers(ctx context.Context) error {
 		if err := n.initLeiosPipelineManager(n.ctx); err != nil { //nolint:contextcheck
 			return fmt.Errorf(
 				"failed to reinitialize leios pipeline manager: %w",
+				err,
+			)
+		}
+		if err := n.initLeiosAdaptiveEndorsements(n.ctx); err != nil { //nolint:contextcheck
+			return fmt.Errorf(
+				"failed to reinitialize leios adaptive endorsements: %w",
 				err,
 			)
 		}
@@ -849,6 +1013,14 @@ func (n *Node) reinitializeBackgroundManagers(ctx context.Context) error {
 // peerGov. Must run after reinitializeBackgroundManagers (mempool/
 // chainsyncState come after the background managers in Run()'s order,
 // though nothing here actually depends on them).
+//
+// Callers must hold n.liveLifecycleMu. Every field reassigned here is read
+// by live background goroutines that take that lock to see a stable set --
+// withLiveChainsyncState for n.chainsyncState, WithLiveComponents for the
+// wider group -- and the ledger's read-chain loop reaches n.chainsyncState
+// that way once per gather pass, through GetActiveConnectionFunc. Restore
+// and Truncate hold it across the whole quiesce-through-reinitialize
+// sequence; a caller that reaches this directly has to take it too.
 func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 	mempoolSelection := n.config.pluginSelections[plugin.CapabilityMempool]
 	var err error
@@ -858,60 +1030,26 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 		plugin.CapabilityMempool,
 		mempoolSelection.Provider,
 		mempoolSelection.Config,
-		mempool.ProviderDependencies{
-			PromRegistry:    n.config.promRegistry,
-			Validator:       n.ledgerState,
-			Logger:          n.config.logger,
-			EventBus:        n.eventBus,
-			CurrentSlotFunc: n.ledgerState.CurrentOrTipSlot,
-		},
+		n.mempoolDependencies(),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to recreate mempool: %w", err)
 	}
 	n.ledgerState.SetMempool(&ledgerMempoolAdapter{source: n.mempool})
 
-	chainsyncCfg := chainsync.DefaultConfig()
-	if n.config.chainsyncMaxClients > 0 {
-		chainsyncCfg.MaxClients = n.config.chainsyncMaxClients
-	}
-	if n.config.chainsyncStallTimeout > 0 {
-		chainsyncCfg.StallTimeout = n.config.chainsyncStallTimeout
-	}
-	chainsyncCfg.HeaderSyncStrategy = n.config.chainsyncStrategy
-	chainsyncCfg.PromRegistry = n.config.promRegistry
-	n.chainsyncState = chainsync.NewStateWithConfig(
+	n.publishChainsyncState(chainsync.NewStateWithConfig(
 		n.eventBus,
 		n.ledgerState,
-		chainsyncCfg,
-	)
-	n.chainsyncClientRemoveSubId = n.eventBus.SubscribeFunc(
-		chainsync.ClientRemoveRequestedEventType,
-		n.chainsyncState.HandleClientRemoveRequestedEvent,
-	)
+		n.chainsyncConfig(),
+	))
+	n.chainsyncClientRemoveSubId = n.subscribeChainsyncClientRemoveRequests()
 
 	// Providers, not eagerly-computed values, matching Run. Resolving these
 	// here would capture the outgoing ouroboros instance that is replaced
 	// below, so every listener and outbound dial would install protocol
 	// handlers bound to a closed Ouroboros and the node would never resume
 	// syncing after the restore.
-	n.connManager = connmanager.NewConnectionManager(
-		connmanager.ConnectionManagerConfig{
-			Logger:   n.config.logger,
-			EventBus: n.eventBus,
-			ListenersProvider: func() []connmanager.ListenerConfig {
-				return n.ouroboros().ConfigureListeners(n.config.listeners)
-			},
-			OutboundSourcePort: n.config.outboundSourcePort,
-			OutboundConnOptsProvider: func() []ouroboros.ConnectionOptionFunc {
-				return n.ouroboros().OutboundConnOpts()
-			},
-			PromRegistry:        n.config.promRegistry,
-			MaxConnectionsPerIP: n.config.maxConnectionsPerIP,
-			MaxInboundConns:     n.config.maxInboundConns,
-			ConnClosedFunc:      n.handleConnManagerClosed,
-		},
-	)
+	n.connManager = n.newConnectionManager()
 	n.connManagerRecycleSubId = n.subscribeConnectionRecycleRequests(
 		n.connManager.HandleConnectionRecycleRequestedEvent,
 	)
@@ -924,42 +1062,7 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to recreate ledger relay provider: %w", err)
 	}
-	ledgerPeerProvider := ledgerpeers.NewProvider(n.poolRelayProvider)
-
-	var useLedgerAfterSlot int64 = -1
-	if n.config.topologyConfig != nil {
-		useLedgerAfterSlot = n.config.topologyConfig.UseLedgerAfterSlot
-	}
-	peerGovConfig := peergov.PeerGovernorConfig{
-		Logger:          n.config.logger,
-		EventBus:        n.eventBus,
-		ConnManager:     n.connManager,
-		DisableOutbound: n.config.isDevMode(),
-		PromRegistry:    n.config.promRegistry,
-		PeerRequestFunc: func(peer *peergov.Peer) []string {
-			return n.ouroboros().RequestPeersFromPeer(peer)
-		},
-		LedgerPeerProvider:                   ledgerPeerProvider,
-		UseLedgerAfterSlot:                   useLedgerAfterSlot,
-		LedgerPeerTarget:                     n.config.ledgerPeerTarget,
-		ActivePeersTopologyQuota:             n.config.activePeersTopologyQuota,
-		ActivePeersGossipQuota:               n.config.activePeersGossipQuota,
-		ActivePeersLedgerQuota:               n.config.activePeersLedgerQuota,
-		InboundWarmTarget:                    n.config.inboundWarmTarget,
-		InboundHotQuota:                      n.config.inboundHotQuota,
-		InboundMinTenure:                     n.config.inboundMinTenure,
-		InboundHotScoreThreshold:             n.config.inboundHotScoreThreshold,
-		InboundPruneAfter:                    n.config.inboundPruneAfter,
-		InboundDuplexOnlyForHot:              n.config.inboundDuplexOnlyForHot,
-		InboundCooldown:                      n.config.inboundCooldown,
-		MinHotPeers:                          n.config.minHotPeers,
-		ReconcileInterval:                    n.config.reconcileInterval,
-		InactivityTimeout:                    n.config.inactivityTimeout,
-		SyncProgressProvider:                 n.ledgerState,
-		BootstrapPromotionMinDiversityGroups: n.config.bootstrapPromotionMinDiversityGroups,
-	}
-	applyPeerTargets(n.config, &peerGovConfig)
-	n.peerGov = peergov.NewPeerGovernor(peerGovConfig)
+	n.setPeerGovernor(n.newPeerGovernor())
 	// Replace ouroboros. It takes its dependencies at construction and never
 	// reassigns them, so rebuilding those dependencies means rebuilding it
 	// too. Closing the old instance first is required, not merely tidy: it
@@ -975,6 +1078,7 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 	// The connection-event subscriptions registered during Run do not need
 	// re-registering: they are closures over n, so they resolve whichever
 	// instance n.ouroboros currently holds.
+	//nolint:contextcheck // Close bounds its own drain; the restore deadline must not cut it short.
 	if err := n.ouroboros().Close(); err != nil {
 		return fmt.Errorf("failed to close previous ouroboros: %w", err)
 	}
@@ -985,6 +1089,7 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 	ouroborosCfg.ChainsyncState = n.chainsyncState
 	ouroborosCfg.ConnManager = n.connManager
 	ouroborosCfg.PeerGov = n.peerGov
+	//nolint:contextcheck // The replacement owns its Close-bound lifecycle and must outlive this restore operation context.
 	rebuiltOuroboros, err := ouroborosPkg.NewOuroboros(ouroborosCfg)
 	if err != nil {
 		return fmt.Errorf("failed to reconstruct ouroboros: %w", err)
@@ -994,7 +1099,12 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 	// without this the replacement instance would silently lose Leios vote
 	// and pipeline handling. Same call Run makes after its construction.
 	if err := n.attachLeiosHandlers(rebuiltOuroboros); err != nil {
-		return err
+		//nolint:contextcheck // Close bounds its own drain; see the Close above.
+		closeErr := rebuiltOuroboros.Close()
+		if errors.Is(closeErr, ouroborosPkg.ErrLeiosPersistDrainUnconfirmed) {
+			closeErr = errors.Join(errStorageDrainUnconfirmed, closeErr)
+		}
+		return errors.Join(err, closeErr)
 	}
 	n.ouroborosRef.Store(rebuiltOuroboros)
 	// Re-register the chainsync resync handler: Close took the previous
@@ -1006,25 +1116,24 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 	// disabled. This matches Run's own long-lived subscription.
 	n.ouroboros().SubscribeChainsyncResync(n.ctx) //nolint:contextcheck
 
-	genesisSelectionMode := n.config.genesisBootstrap &&
-		!n.config.intersectTip &&
-		len(n.config.intersectPoints) == 0
+	genesisSelectionMode := n.config.genesisSelectionEligible()
 	if n.config.topologyConfig != nil {
 		topologyConfig := n.config.topologyConfig
 		usePeerSnapshot := genesisSelectionMode &&
 			topologyConfig.PeerSnapshot != nil &&
 			topologyConfig.PeerSnapshot.HasRelays()
-		if usePeerSnapshot {
-			topologyConfig = topologyConfig.WithoutBootstrapPeers()
-		}
-		n.peerGov.LoadTopologyConfig(topologyConfig)
+		// Address normalization bounds its own DNS lookup.
+		//nolint:contextcheck
+		n.peerGov.LoadTopologyConfig(
+			topologyConfig,
+		)
 		if usePeerSnapshot {
 			added := n.peerGov.LoadPeerSnapshot(
 				ctx,
 				n.config.topologyConfig.PeerSnapshot,
 			)
-			if added == 0 {
-				n.peerGov.LoadTopologyConfig(n.config.topologyConfig)
+			if added > 0 {
+				n.peerGov.PreferPeerSnapshot()
 			}
 		}
 	}
@@ -1045,7 +1154,7 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 }
 
 // reinitializeAPIServers rebuilds the optional, storage-mode/config-gated API
-// servers (utxorpc, midnightServer, blockfrostAPI, meshAPI,
+// servers (utxorpc, midnightServer, blockfrostAPI, kupoAPI, meshAPI,
 // offchainMetadataFetcher), matching Run()'s gating exactly. The Bark blob-
 // store client (n.config.barkBaseUrl) is handled in reinitializeCoreStorage
 // since it wires directly onto n.db, not a separate server object.
@@ -1068,13 +1177,15 @@ func (n *Node) reinitializeAPIServers() error {
 	if err != nil {
 		return err
 	}
-	if n.config.storageMode.IsAPI() && utxorpcPort > 0 {
+	if n.apiStorageMode().IsAPI() && utxorpcPort > 0 {
 		err = plugin.ResolveProvider(
 			n.ctx, n.pluginHost, plugin.CapabilityAPIUtxorpc,
 			utxorpcSelection.Provider, utxorpcSelection.Config,
 			utxorpc.ProviderDependencies{
+				Listen: n.config.apiListenerFactory,
 				Logger: n.config.logger, EventBus: n.eventBus,
 				LedgerState: n.ledgerState, Mempool: n.mempool,
+				QueryDatabase:      n.utxorpcQueryDatabase(),
 				Host:               n.config.bindAddr,
 				CORSAllowedOrigins: n.config.corsAllowedOrigins,
 			},
@@ -1088,32 +1199,10 @@ func (n *Node) reinitializeAPIServers() error {
 		n.bark.ResumeDB(n.db)
 	}
 
-	if midnightServerActive(n.config.storageMode, n.config.midnight) {
+	if midnightServerActive(n.apiStorageMode(), n.config.midnight) {
 		var err error
 		n.midnightServer, err = midnightserver.New(
-			midnightserver.Config{
-				Logger:   n.config.logger,
-				Metadata: n.db.Metadata(),
-				BlockNumberByHash: func(hash []byte) (uint64, bool, error) {
-					block, err := database.BlockByHash(n.db, hash)
-					if err != nil {
-						if errors.Is(err, models.ErrBlockNotFound) {
-							return 0, false, nil
-						}
-						return 0, false, err
-					}
-					return block.Number, true, nil
-				},
-				Host:              n.config.midnight.Host,
-				Port:              n.config.midnight.Port,
-				TLSCertFilePath:   n.config.tlsCertFilePath,
-				TLSKeyFilePath:    n.config.tlsKeyFilePath,
-				ReflectionEnabled: n.config.midnight.ReflectionEnabled,
-				ShutdownTimeout:   n.config.shutdownTimeout,
-				Database:          midnightserver.NewDatabase(n.db),
-				SlotTimer:         n.ledgerState,
-				PromRegistry:      n.config.promRegistry,
-			},
+			n.midnightServerConfig(),
 		)
 		if err != nil {
 			return fmt.Errorf(
@@ -1132,8 +1221,10 @@ func (n *Node) reinitializeAPIServers() error {
 	if err != nil {
 		return err
 	}
-	if n.config.storageMode.IsAPI() && blockfrostPort > 0 {
-		adapter, err := blockfrost.NewNodeAdapter(n.ledgerState, n.mempool)
+	if n.apiStorageMode().IsAPI() && blockfrostPort > 0 {
+		adapter, err := blockfrost.NewNodeAdapter(
+			n.ledgerState, n.mempool, n.indexerStore,
+		)
 		if err != nil {
 			return fmt.Errorf("recreating blockfrost node adapter: %w", err)
 		}
@@ -1141,12 +1232,42 @@ func (n *Node) reinitializeAPIServers() error {
 			n.ctx, n.pluginHost, plugin.CapabilityAPIBlockfrost,
 			blockfrostSelection.Provider, blockfrostSelection.Config,
 			blockfrost.ProviderDependencies{
-				Node: adapter, Logger: n.config.logger, Host: n.config.bindAddr,
+				Listen: n.config.apiListenerFactory,
+				Node:   adapter, Logger: n.config.logger, Host: n.config.bindAddr,
 				CORSAllowedOrigins: n.config.corsAllowedOrigins,
+				Ready:              n.apiReadiness(),
 			},
 		)
 		if err != nil {
 			return fmt.Errorf("restarting blockfrost API: %w", err)
+		}
+	}
+
+	kupoSelection, kupoPort, err := n.apiPluginSelection(
+		plugin.CapabilityAPIKupo,
+	)
+	if err != nil {
+		return err
+	}
+	if n.apiStorageMode().IsAPI() && kupoPort > 0 {
+		adapter, err := kupo.NewNodeAdapter(
+			n.ledgerState, n.indexerStore,
+		)
+		if err != nil {
+			return fmt.Errorf("recreating kupo node adapter: %w", err)
+		}
+		err = plugin.ResolveProvider(
+			n.ctx, n.pluginHost, plugin.CapabilityAPIKupo,
+			kupoSelection.Provider, kupoSelection.Config,
+			kupo.ProviderDependencies{
+				Listen: n.config.apiListenerFactory,
+				Node:   adapter, Logger: n.config.logger, Host: n.config.bindAddr,
+				CORSAllowedOrigins: n.config.corsAllowedOrigins,
+				Ready:              n.apiReadiness(),
+			},
+		)
+		if err != nil {
+			return fmt.Errorf("restarting kupo API: %w", err)
 		}
 	}
 
@@ -1156,36 +1277,33 @@ func (n *Node) reinitializeAPIServers() error {
 	if err != nil {
 		return err
 	}
-	if n.config.storageMode.IsAPI() && meshPort > 0 {
+	if n.apiStorageMode().IsAPI() && meshPort > 0 {
 		var genesisHash string
-		var genesisStartTimeSec int64
 		if nc := n.config.cardanoNodeConfig; nc != nil {
 			genesisHash = nc.ByronGenesisHash
-			if sg := nc.ShelleyGenesis(); sg != nil {
-				genesisStartTimeSec = sg.SystemStart.Unix()
-			}
 		}
-		if genesisHash == "" || genesisStartTimeSec == 0 {
+		if genesisHash == "" {
 			return errors.New(
 				"mesh API requires Cardano node config " +
-					"(Byron genesis hash and Shelley genesis)",
+					"(Byron genesis hash)",
 			)
 		}
 		err = plugin.ResolveProvider(
 			n.ctx, n.pluginHost, plugin.CapabilityAPIMesh,
 			meshSelection.Provider, meshSelection.Config,
 			mesh.ProviderDependencies{
-				Logger:              n.config.logger,
-				LedgerState:         n.ledgerState,
-				Database:            mesh.NewMeshDatabase(n.db),
-				Chain:               n.ledgerState.Chain(),
-				Mempool:             n.mempool,
-				Host:                n.config.bindAddr,
-				Network:             n.config.network,
-				NetworkMagic:        n.config.networkMagic,
-				GenesisHash:         genesisHash,
-				GenesisStartTimeSec: genesisStartTimeSec,
-				CORSAllowedOrigins:  n.config.corsAllowedOrigins,
+				Listen:             n.config.apiListenerFactory,
+				Logger:             n.config.logger,
+				LedgerState:        n.meshLedgerState(),
+				Database:           n.meshDatabase(),
+				Chain:              n.meshChain(),
+				Ready:              n.apiReadiness(),
+				Mempool:            n.mempool,
+				Host:               n.config.bindAddr,
+				Network:            n.config.network,
+				NetworkMagic:       n.config.networkMagic,
+				GenesisHash:        genesisHash,
+				CORSAllowedOrigins: n.config.corsAllowedOrigins,
 			},
 		)
 		if err != nil {
@@ -1193,20 +1311,35 @@ func (n *Node) reinitializeAPIServers() error {
 		}
 	}
 
-	if n.config.storageMode.IsAPI() {
-		fetcher, err := offchainmetadata.New(
-			offchainmetadata.Config{
-				Logger:                n.config.logger,
-				Store:                 n.db.Metadata(),
-				HTTPClient:            n.config.offchainMetadata.HTTPClient,
-				Interval:              n.config.offchainMetadata.Interval,
-				RequestTimeout:        n.config.offchainMetadata.RequestTimeout,
-				UserAgent:             n.config.offchainMetadata.UserAgent,
-				IPFSGatewayURL:        n.config.offchainMetadata.IPFSGatewayURL,
-				BatchSize:             n.config.offchainMetadata.BatchSize,
-				MaxBytes:              n.config.offchainMetadata.MaxBytes,
-				AllowPrivateAddresses: n.config.offchainMetadata.AllowPrivateAddresses,
+	mcpSelection, mcpPort, err := n.apiPluginSelection(
+		plugin.CapabilityAPIMcp,
+	)
+	if err != nil {
+		return err
+	}
+	if mcpPort > 0 {
+		err = plugin.ResolveProvider(
+			n.ctx, n.pluginHost, plugin.CapabilityAPIMcp,
+			mcpSelection.Provider, mcpSelection.Config,
+			mcp.ProviderDependencies{
+				Logger:             n.config.logger,
+				Database:           n.apiDatabase(),
+				LedgerState:        n.ledgerState,
+				Ready:              n.apiReadiness(),
+				Mempool:            n.mempool,
+				Host:               n.config.bindAddr,
+				Network:            n.config.network,
+				CORSAllowedOrigins: n.config.corsAllowedOrigins,
 			},
+		)
+		if err != nil {
+			return fmt.Errorf("recreate mcp API server: %w", err)
+		}
+	}
+
+	if n.apiStorageMode().IsAPI() {
+		fetcher, err := offchainmetadata.New(
+			n.offchainMetadataConfig(),
 		)
 		if err != nil {
 			return fmt.Errorf("recreating off-chain metadata fetcher: %w", err)
@@ -1241,14 +1374,33 @@ func (n *Node) reinitializeAPIServers() error {
 // election, block forger, Leios vote wiring) if block production is
 // enabled, reusing the same helper methods Run() calls
 // (node_forging.go) rather than duplicating their bodies.
-func (n *Node) reinitializeBlockProducer() error {
+func (n *Node) reinitializeBlockProducer() (retErr error) {
 	if !n.config.blockProducer {
 		return nil
 	}
+	if err := n.prepareMultiPool(); err != nil {
+		return fmt.Errorf("block producer pools: %w", err)
+	}
+	watchBaseline := n.credentialWatchBaseline()
 	creds, err := n.validateBlockProducerStartup()
 	if err != nil {
 		return fmt.Errorf("block producer startup validation failed: %w", err)
 	}
+	// If teardown could not confirm the old consumers stopped, intentionally
+	// retain their credentials without closing them: they may still use the keys.
+	n.blockProducerCreds.Store(creds)
+	n.setEquivocationSelfPoolID(creds)
+	// validateBlockProducerStartup may have dialled a KES agent and started
+	// its serve-key loop. Unlike Run's failure path this one leaves the node
+	// running, so a failure below would otherwise leave that loop installing
+	// key pushes into credentials no forger holds, against an agent
+	// connection nothing reaches until the node shuts down.
+	defer func() {
+		if retErr != nil {
+			n.closeKESAgentClient()
+			n.closeBlockProducerCredentials()
+		}
+	}()
 	if err := n.validateBlockProducerLedger(creds); err != nil {
 		return fmt.Errorf(
 			"block producer credentials failed ledger check: %w",
@@ -1262,39 +1414,16 @@ func (n *Node) reinitializeBlockProducer() error {
 	if err := n.enableLeiosVoting(creds); err != nil {
 		return fmt.Errorf("failed to enable leios voting: %w", err)
 	}
-	if n.blockForger != nil {
-		n.ledgerState.SetForgedBlockChecker(n.blockForger.SlotTracker())
-		n.ledgerState.SetForgingEnabled(true)
-		n.ledgerState.SetSlotBattleRecorder(n.blockForger)
+	//nolint:contextcheck // n.ctx is the node's lifecycle context, the forgers' parent
+	if err := n.startPoolProducers(n.ctx); err != nil {
+		return fmt.Errorf("failed to restart block producer pools: %w", err)
 	}
+	n.wireForgedBlockTracking()
+	// The rebuild replaced every pool producer, so the reload loops started
+	// at Run still hold the old ones and their offer channels. Restarting
+	// them replaces those loops; it runs after the last step that can fail.
+	n.startKeyReloadLoops(watchBaseline)
 	return nil
-}
-
-// databaseConfig builds the database.Config Run() itself builds inline;
-// factored out here so reinitializeCoreStorage and Truncate's temporary
-// pre-reinitialize database handle don't duplicate the literal a third
-// time (Run()'s own copy in node.go is intentionally left untouched).
-func (n *Node) databaseConfig() *database.Config {
-	return &database.Config{
-		DataDir:              n.config.dataDir,
-		Logger:               n.config.logger,
-		PromRegistry:         n.config.promRegistry,
-		StorageMode:          string(n.config.storageMode),
-		Network:              n.config.network,
-		NetworkMagic:         n.config.networkMagic,
-		StartEra:             string(n.config.startEra),
-		StrictUtxoValidation: n.config.strictUtxoValidation,
-		BlobPlugin: n.config.pluginSelections[plugin.CapabilityStorageBlob].
-			Provider,
-		MetadataPlugin: n.config.pluginSelections[plugin.CapabilityStorageMetadata].
-			Provider,
-		CacheConfig: database.CborCacheConfig{
-			BlockLRUEntries: n.config.cacheBlockLRUEntries,
-			HotUtxoEntries:  n.config.cacheHotUtxoEntries,
-			HotTxEntries:    n.config.cacheHotTxEntries,
-			HotTxMaxBytes:   n.config.cacheHotTxMaxBytes,
-		},
-	}
 }
 
 // storageSelections returns this node's configured blob/metadata provider
@@ -1306,25 +1435,33 @@ func (n *Node) storageSelections() internalplugins.StorageSelections {
 	return internalplugins.StorageSelections{
 		Blob:     n.config.pluginSelections[plugin.CapabilityStorageBlob],
 		Metadata: n.config.pluginSelections[plugin.CapabilityStorageMetadata],
+		SplitIndexer: n.splitIndexer() ||
+			(n.config.cfg != nil && n.config.cfg.ServerCoreNamespace),
 	}
 }
 
 // storageDependencies returns the shared application settings injected
-// into storage providers for dataDir, mirroring Run()'s own construction
-// (node.go) but parameterized so a temporary handle (e.g. Truncate's
+// into storage providers for dataDir. Run and live rebuilds use it, while
+// a temporary handle (e.g. Truncate's
 // tmpDB, or Restore's staging-directory validation) can target a
 // different directory than n.config.dataDir.
 func (n *Node) storageDependencies(
 	dataDir string,
-) internalplugins.StorageDependencies {
-	return internalplugins.StorageDependencies{
-		DataDir:        dataDir,
-		RunMode:        n.config.runMode,
-		StorageMode:    string(n.config.storageMode),
-		MaxConnections: n.config.DatabaseWorkerPoolConfig.WorkerPoolSize,
-		Logger:         n.config.logger,
-		TracingEnabled: n.config.tracing,
+) (internalplugins.StorageDependencies, error) {
+	genesisStakingEmpty, err := n.genesisStakingEmpty()
+	if err != nil {
+		return internalplugins.StorageDependencies{}, err
 	}
+	return internalplugins.StorageDependencies{
+		DataDir:             dataDir,
+		RunMode:             n.config.runMode,
+		StorageMode:         string(n.config.storageMode),
+		MaxConnections:      n.config.DatabaseWorkerPoolConfig.WorkerPoolSize,
+		Logger:              n.config.logger,
+		TracingEnabled:      n.config.tracing,
+		GenesisStakingEmpty: genesisStakingEmpty,
+		StatementGuard:      n.statementGuard(),
+	}, nil
 }
 
 // reinitializeAndResume reconstructs and restarts every component
@@ -1334,6 +1471,11 @@ func (n *Node) storageDependencies(
 // from — so it brings the whole node down (n.cancel()) for a supervised
 // restart, the same way LedgerStateConfig.FatalErrorFunc does elsewhere.
 func (n *Node) reinitializeAndResume(ctx context.Context) error {
+	// Restore and Truncate removed the marker when they began, but the
+	// selector keeps running, and a Genesis exit taken on the old chain can
+	// have written it again. It goes before any fallible rebuild step, so a
+	// rebuild that fails cannot leave it behind for the next start.
+	n.removeCaughtUpMarker()
 	steps := []struct {
 		name string
 		fn   func() error
@@ -1341,9 +1483,15 @@ func (n *Node) reinitializeAndResume(ctx context.Context) error {
 		{"core storage", func() error {
 			return n.reinitializeCoreStorage(ctx)
 		}},
+		{"indexer database", func() error {
+			return n.openIndexerWriter(ctx)
+		}},
 		{"midnight indexer", n.reinitializeMidnightIndexer},
 		{"background managers", func() error {
 			return n.reinitializeBackgroundManagers(ctx)
+		}},
+		{"indexer writer", func() error {
+			return n.startIndexerWriter(n.ctx) //nolint:contextcheck
 		}},
 		{"networking core", func() error {
 			return n.reinitializeNetworkingCore(ctx)
@@ -1357,6 +1505,9 @@ func (n *Node) reinitializeAndResume(ctx context.Context) error {
 			return fmt.Errorf("reinitialize %s: %w", step.name, err)
 		}
 	}
+	// The cleanup survives the restore/truncate operation and is stopped by
+	// the node's storage lifecycle before that storage can close.
+	n.startUtxoMigrationCleanup(n.ctx) //nolint:contextcheck
 	return nil
 }
 
@@ -1392,7 +1543,42 @@ func (n *Node) Snapshot(
 			"node database is not open",
 		)
 	}
-	return lifecycle.SnapshotToCloud(
+	manifestOpts, err := dblifecycle.ManifestOptions(n.config.databaseLifecycle)
+	if err != nil {
+		return lifecycle.Manifest{}, err
+	}
+	manifestOpts = append(
+		manifestOpts,
+		lifecycle.WithMaxCommitPause(
+			n.config.databaseLifecycle.SnapshotMaxCommitPause,
+		),
+	)
+	if set := n.utxoSetBackuper(); set != nil {
+		manifestOpts = append(manifestOpts, lifecycle.WithUtxoSetBackup(set))
+	}
+	var (
+		stagedIndexer string
+		indexerMeta   indexerPayload
+	)
+	if n.splitIndexer() {
+		if err := n.checkIndexerSnapshotSupported(); err != nil {
+			return lifecycle.Manifest{}, err
+		}
+		// The IndexerDB first: its tip never passes the ledger's, and the
+		// ledger snapshot below is taken at or after it.
+		var cleanup func()
+		stagedIndexer, indexerMeta, cleanup, err = n.captureIndexerPayload(
+			ctx,
+		)
+		if err != nil {
+			return lifecycle.Manifest{}, err
+		}
+		defer cleanup()
+	}
+	if stagedIndexer != "" {
+		manifestOpts = append(manifestOpts, lifecycle.WithIndexerBackup(stagedIndexer, indexerMeta.TipSlot, indexerMeta.TipHash))
+	}
+	manifest, err := lifecycle.SnapshotToCloud(
 		ctx,
 		n.destinationRegistry,
 		n.db,
@@ -1401,10 +1587,15 @@ func (n *Node) Snapshot(
 		dingoversion.GetVersionString(),
 		n.config.pluginSelections[plugin.CapabilityStorageBlob].Provider,
 		n.config.pluginSelections[plugin.CapabilityStorageMetadata].Provider,
-		n.config.databaseLifecycle.SnapshotCloudDestination,
+		lifecycle.EffectiveCloudDestination(
+			n.config.databaseLifecycle.SnapshotCloudDestination,
+			n.config.databaseLifecycle.SnapshotCloudDestinationPrefix,
+		),
 		name,
 		description,
+		manifestOpts...,
 	)
+	return manifest, err
 }
 
 func (n *Node) stopForPendingRestoreRollback(
@@ -1451,14 +1642,75 @@ func (n *Node) Restore(
 ) (lifecycle.Manifest, error) {
 	n.liveLifecycleMu.Lock()
 	defer n.liveLifecycleMu.Unlock()
+	n.networkingCoreMu.Lock()
+	defer n.networkingCoreMu.Unlock()
 	// Excludes a concurrent Snapshot too -- see snapshotMu's doc comment
 	// (node.go) for why Snapshot itself only takes this lock, not
 	// liveLifecycleMu.
 	n.snapshotMu.Lock()
 	defer n.snapshotMu.Unlock()
 
+	// Resolved before anything is quiesced so an unusable trust key refuses
+	// the restore while the node is still serving.
+	manifestOpts, err := dblifecycle.ManifestOptions(n.config.databaseLifecycle)
+	if err != nil {
+		return lifecycle.Manifest{}, err
+	}
+
+	restoreStorage := n.restoreStorageConfig()
+	validateManifest := func(m lifecycle.Manifest) error {
+		compatibilityGates := n.nodeSettingsGateValues()
+		if n.splitIndexer() {
+			compatibilityGates["indexer_layout"] = n.indexerLayout()
+		}
+		if n.config.networkMagic != 0 {
+			compatibilityGates["network_magic"] = strconv.FormatUint(
+				uint64(n.config.networkMagic), 10,
+			)
+		}
+		if n.config.startEra != "" {
+			compatibilityGates["start_era"] = string(n.config.startEra)
+		} else {
+			compatibilityGates["start_era"] = nodesettings.NoStartEra
+		}
+		if err := restoreStorage.CheckCompatibility(
+			m,
+			n.config.pluginSelections[plugin.CapabilityStorageBlob].Provider,
+			n.config.pluginSelections[plugin.CapabilityStorageMetadata].Provider,
+			string(n.config.storageMode),
+			n.config.network,
+			compatibilityGates,
+		); err != nil {
+			return fmt.Errorf(
+				"snapshot is not compatible with the running node: %w", err,
+			)
+		}
+		return nil
+	}
+	if n.splitIndexer() {
+		// Refuse an incompatible snapshot before pausing the node. Restore
+		// validates the manifest again before touching any staged stores.
+		manifest, err := lifecycle.PeekManifest(
+			ctx, n.destinationRegistry, snapshotDir, manifestOpts...,
+		)
+		if err != nil {
+			return lifecycle.Manifest{}, err
+		}
+		if err := validateManifest(manifest); err != nil {
+			return lifecycle.Manifest{}, err
+		}
+	}
+
+	// Every removal and rename below works by pathname in dataDir's
+	// parent, so that parent must be one no other user can modify. This
+	// check runs before the first of them, while the node is still serving.
+	if err := lifecycle.ValidateRestoreWorkParent(
+		filepath.Dir(n.config.dataDir),
+	); err != nil {
+		return lifecycle.Manifest{}, fmt.Errorf("restore: %w", err)
+	}
 	stagingDir := n.config.dataDir + restoreStagingSuffix
-	if err := os.RemoveAll(stagingDir); err != nil {
+	if err := lifecycle.RemoveRestoreWorkDir(stagingDir); err != nil {
 		return lifecycle.Manifest{}, fmt.Errorf(
 			"clear restore staging directory: %w", err,
 		)
@@ -1477,6 +1729,10 @@ func (n *Node) Restore(
 		)
 	}
 	defer restoreHost.Stop(context.WithoutCancel(ctx)) //nolint:errcheck
+
+	// The operation is about to change the chain the caught-up marker vouched
+	// for, and some of its failure paths stop the node without a rebuild.
+	n.removeCaughtUpMarker()
 
 	// Quiesce and close this node's own storage BEFORE any restore work
 	// touches either the staging directory or (for a client/server
@@ -1569,38 +1825,12 @@ func (n *Node) Restore(
 	manifest, recovery, err := lifecycle.RestoreRecoverable(
 		metadata.AllowResetOfPopulatedTarget(ctx),
 		restoreHost, n.destinationRegistry, snapshotDir, stagingDir,
-		func(m lifecycle.Manifest) error {
-			compatibilityGates := n.nodeSettingsGateValues()
-			if n.config.networkMagic != 0 {
-				compatibilityGates["network_magic"] = strconv.FormatUint(
-					uint64(n.config.networkMagic), 10,
-				)
-			}
-			if n.config.startEra != "" {
-				compatibilityGates["start_era"] = string(n.config.startEra)
-			} else {
-				compatibilityGates["start_era"] = nodesettings.NoStartEra
-			}
-			if err := m.CheckCompatibility(
-				n.config.pluginSelections[plugin.CapabilityStorageBlob].Provider,
-				n.config.pluginSelections[plugin.CapabilityStorageMetadata].Provider,
-				string(n.config.storageMode),
-				n.config.network,
-				compatibilityGates,
-			); err != nil {
-				return fmt.Errorf(
-					"snapshot is not compatible with the running node: %w", err,
-				)
-			}
-			return nil
-		},
-		lifecycle.RestoreStorageConfig{
-			Blob:     n.config.pluginSelections[plugin.CapabilityStorageBlob].Config,
-			Metadata: n.config.pluginSelections[plugin.CapabilityStorageMetadata].Config,
-		},
+		validateManifest,
+		restoreStorage,
+		manifestOpts...,
 	)
 	if err != nil {
-		_ = os.RemoveAll(stagingDir)
+		_ = lifecycle.RemoveRestoreWorkDir(stagingDir)
 		if stopErr := n.stopForPendingRestoreRollback(err, recovery); stopErr != nil {
 			return lifecycle.Manifest{}, stopErr
 		}
@@ -1615,6 +1845,15 @@ func (n *Node) Restore(
 
 	backupDir, err := n.swapInRestoredDataDir(stagingDir)
 	if err != nil {
+		if errors.Is(err, errRestoreSwapActivated) {
+			n.cancel()
+			return lifecycle.Manifest{}, fmt.Errorf(
+				"%w (pre-restore local backup preserved at %q and remote rollback backup at %q pending a restart)",
+				err,
+				backupDir,
+				recovery.BackupDir(),
+			)
+		}
 		if rollbackErr := recovery.Rollback(ctx); rollbackErr != nil {
 			n.cancel()
 			return lifecycle.Manifest{}, errors.Join(err, rollbackErr)
@@ -1659,23 +1898,27 @@ func (n *Node) Restore(
 			recovery.BackupDir(),
 		)
 	}
-	if err := recovery.Commit(); err != nil {
+	if err := finalizeSuccessfulRestore(recovery.Commit, backupDir); err != nil {
 		n.config.logger.Warn(
-			"failed to remove remote rollback backup after a successful restore",
-			"dir",
-			recovery.BackupDir(),
+			"failed to finalize restore recovery after a successful restore",
+			"remote_recovery_dir", recovery.BackupDir(),
+			"local_backup_dir", backupDir,
 			"error",
 			err,
 		)
-	}
-	if err := os.RemoveAll(backupDir); err != nil {
-		n.config.logger.Warn(
-			"failed to remove pre-restore backup after a successful restore",
-			"dir", backupDir,
-			"error", err,
-		)
+		return manifest, nil
 	}
 	return manifest, nil
+}
+
+func finalizeSuccessfulRestore(commit func() error, backupDir string) error {
+	if err := commit(); err != nil {
+		return fmt.Errorf("commit remote restore recovery: %w", err)
+	}
+	if err := lifecycle.RemoveRestoreWorkDir(backupDir); err != nil {
+		return fmt.Errorf("remove pre-restore backup: %w", err)
+	}
+	return nil
 }
 
 // errRestoreSwapUnrecoverable marks a swapInRestoredDataDir failure where
@@ -1686,16 +1929,21 @@ var errRestoreSwapUnrecoverable = errors.New(
 	"data directory swap left no usable data directory in place",
 )
 
+var errRestoreSwapActivated = errors.New(
+	"restored data directory was activated but its durability is unconfirmed",
+)
+
 // errStorageDrainUnconfirmed marks a quiesceForLiveLifecycleOp or
 // closeStorageForLiveLifecycleOp failure where a background goroutine could
 // not be confirmed to have exited before its bounded wait timed out —
 // currently n.ledgerState.Close()'s rollback-event/dbWorkerPool waits, the
-// leios persist writer's drain (PauseLeiosPersistWriterForLiveLifecycleOp),
-// or a storage provider whose context-bounded Stop returned before its cleanup
-// completed. Unlike every other error
-// these functions can return, this one means a goroutine may still be
-// reading/writing n.db, not merely that some cleanup step reported failure
-// after the resource was already unused. Restore/Truncate must not treat
+// Leios persistence/GC worker drain
+// (PauseLeiosPersistWriterForLiveLifecycleOp), the deferred-index maintenance
+// goroutine, or a non-durable storage provider whose context-bounded Stop
+// returned before its cleanup completed. Unlike every
+// other error these functions can return, this one means a goroutine may
+// still be reading/writing n.db; other errors may only report cleanup failure
+// after a resource is already unused. Restore/Truncate must not treat
 // this the way they treat every other quiesce/close-storage error (attempt
 // reinitializeAndResume against the same on-disk data): reopening storage a
 // still-running goroutine may be touching is exactly the use-after-close
@@ -1751,7 +1999,12 @@ func (n *Node) swapInRestoredDataDir(
 	dataDir := n.config.dataDir
 	parentDir := filepath.Dir(dataDir)
 	backupDir = dataDir + preRestoreBackupSuffix
-	_ = os.RemoveAll(backupDir)
+	if err := lifecycle.ValidateRestoreWorkParent(parentDir); err != nil {
+		return "", fmt.Errorf("swap restored data directory: %w", err)
+	}
+	if err := lifecycle.RemoveRestoreWorkDir(backupDir); err != nil {
+		return "", fmt.Errorf("clear pre-restore backup: %w", err)
+	}
 	if err := os.Rename(dataDir, backupDir); err != nil {
 		return "", fmt.Errorf("move aside current data directory: %w", err)
 	}
@@ -1806,9 +2059,9 @@ func (n *Node) swapInRestoredDataDir(
 		return "", fmt.Errorf("activate restored data directory: %w", err)
 	}
 	if err := syncDataDirParent(parentDir); err != nil {
-		return "", fmt.Errorf(
-			"sync %q after activating restored data directory: %w",
-			parentDir, err,
+		return backupDir, fmt.Errorf(
+			"%w: sync %q after activating restored data directory: %w",
+			errRestoreSwapActivated, parentDir, err,
 		)
 	}
 	return backupDir, nil
@@ -1829,8 +2082,8 @@ func (n *Node) swapInRestoredDataDir(
 //   - Neither exists, or only stagingDir exists (no completed swap ever
 //     started, or one was interrupted before the first rename): nothing to
 //     reconcile. A leftover stagingDir is harmless -- the next Restore
-//     call's own os.RemoveAll(stagingDir) clears it -- and is deliberately
-//     left in place here rather than removed, so an operator has
+//     call clears it through lifecycle.RemoveRestoreWorkDir -- and is
+//     deliberately left in place here rather than removed, so an operator has
 //     something to inspect if a restore keeps failing before ever
 //     reaching the swap.
 //   - backupDir exists, dataDir does not: interrupted between the swap's
@@ -1845,6 +2098,11 @@ func (n *Node) swapInRestoredDataDir(
 //     data actually works, at which point Run() removes backupDir itself
 //     (mirroring Restore's own in-process backup removal once
 //     reinitializeAndResume proves the same thing without a restart).
+//
+// Whenever backupDir exists, dataDir's parent must pass
+// lifecycle.ValidateRestoreWorkParent before anything is renamed or removed;
+// otherwise this returns an error and startup stops with every directory
+// left as found.
 func (n *Node) reconcileInterruptedLiveRestoreSwap() error {
 	dataDir := n.config.dataDir
 	backupDir := dataDir + preRestoreBackupSuffix
@@ -1862,6 +2120,14 @@ func (n *Node) reconcileInterruptedLiveRestoreSwap() error {
 		)
 	}
 
+	// Both outcomes below rename or remove by pathname in dataDir's parent.
+	// Refuse to start rather than act on names another user could have
+	// pointed at the live data directory.
+	if err := lifecycle.ValidateRestoreWorkParent(
+		filepath.Dir(dataDir),
+	); err != nil {
+		return fmt.Errorf("reconcile interrupted restore swap: %w", err)
+	}
 	_, dataErr := os.Stat(dataDir)
 	switch {
 	case os.IsNotExist(dataErr):
@@ -1883,7 +2149,7 @@ func (n *Node) reconcileInterruptedLiveRestoreSwap() error {
 				filepath.Dir(dataDir), err,
 			)
 		}
-		_ = os.RemoveAll(stagingDir)
+		_ = lifecycle.RemoveRestoreWorkDir(stagingDir)
 		return nil
 	case dataErr != nil:
 		return fmt.Errorf("stat data directory %q: %w", dataDir, dataErr)
@@ -1895,9 +2161,119 @@ func (n *Node) reconcileInterruptedLiveRestoreSwap() error {
 			"backup_dir", backupDir,
 			"data_dir", dataDir,
 		)
-		_ = os.RemoveAll(stagingDir)
+		_ = lifecycle.RemoveRestoreWorkDir(stagingDir)
 		return nil
 	}
+}
+
+func (n *Node) restoreStorageConfig() lifecycle.RestoreStorageConfig {
+	restoreStorage := lifecycle.RestoreStorageConfig{
+		Blob:          n.config.pluginSelections[plugin.CapabilityStorageBlob].Config,
+		Metadata:      n.config.pluginSelections[plugin.CapabilityStorageMetadata].Config,
+		ActiveDataDir: n.config.dataDir,
+		RecoveryMarkerDirs: []string{
+			n.config.dataDir,
+			n.config.dataDir + preRestoreBackupSuffix,
+		},
+		AlonzoLovelacePerUtxoWord: cardano.AlonzoLovelacePerUtxoWord(
+			n.config.cardanoNodeConfig, "", n.config.network,
+		),
+	}
+	if n.splitIndexer() && n.config.cfg != nil &&
+		storageadopt.SupportsAPIAdoption(n.config.pluginSelections[plugin.CapabilityStorageMetadata].Provider) {
+		restoreStorage.AdoptLegacyAPI = func(ctx context.Context, stagingDir string) error {
+			cfg := *n.config.cfg
+			cfg.StorageMode = "api"
+			cfg.Network = n.config.network
+			cfg.NetworkMagic = n.config.networkMagic
+			cfg.StartEra = n.config.startEra
+			cfg.Plugins.Storage.Blob = n.config.pluginSelections[plugin.CapabilityStorageBlob]
+			cfg.Plugins.Storage.Metadata = n.config.pluginSelections[plugin.CapabilityStorageMetadata]
+			return storageadopt.AdoptStagedAPI(
+				ctx, cfg, n.config.logger, n.config.cardanoNodeConfig, stagingDir,
+			)
+		}
+	}
+	return restoreStorage
+}
+
+// ReconcileInterruptedRestore completes restore recovery before startup or
+// migration opens a database. cfg must describe the stores being recovered.
+func ReconcileInterruptedRestore(ctx context.Context, cfg Config) error {
+	n := &Node{config: cfg}
+	return n.reconcileInterruptedRestore(ctx)
+}
+
+func (n *Node) reconcileInterruptedRestore(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if n.config.dataDir == "" {
+		return nil
+	}
+	if err := n.reconcileInterruptedLiveRestoreSwap(); err != nil {
+		return fmt.Errorf(
+			"reconcile interrupted live restore swap: %w", err,
+		)
+	}
+	if err := n.reconcileInterruptedRemoteRestore(ctx); err != nil {
+		return fmt.Errorf("reconcile interrupted remote restore: %w", err)
+	}
+	return nil
+}
+
+var recoverInterruptedRestore = lifecycle.RecoverInterruptedRestore
+
+func (n *Node) reconcileInterruptedRemoteRestore(ctx context.Context) error {
+	dataDir := n.config.dataDir
+	stagingDir := dataDir + restoreStagingSuffix
+	recoveryDir := lifecycle.RestoreRecoveryDir(stagingDir)
+	if _, err := os.Stat(recoveryDir); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat remote restore recovery directory: %w", err)
+	}
+	_, dataErr := os.Stat(dataDir)
+	_, backupErr := os.Stat(dataDir + preRestoreBackupSuffix)
+	if dataErr != nil && !os.IsNotExist(dataErr) {
+		return fmt.Errorf(
+			"stat data directory during remote restore recovery: %w",
+			dataErr,
+		)
+	}
+	if backupErr != nil && !os.IsNotExist(backupErr) {
+		return fmt.Errorf(
+			"stat backup directory during remote restore recovery: %w",
+			backupErr,
+		)
+	}
+	if !remoteRestoreNeedsRollback(dataErr == nil, backupErr == nil) {
+		return nil
+	}
+	host, err := internalplugins.NewHost()
+	if err != nil {
+		return fmt.Errorf(
+			"build storage plugin host for restore recovery: %w",
+			err,
+		)
+	}
+	defer host.Stop(context.WithoutCancel(ctx)) //nolint:errcheck
+	if err := recoverInterruptedRestore(
+		ctx,
+		host,
+		recoveryDir,
+		stagingDir,
+		n.restoreStorageConfig(),
+		false,
+	); err != nil {
+		return fmt.Errorf("roll back interrupted remote restore: %w", err)
+	}
+	return nil
+}
+
+func remoteRestoreNeedsRollback(dataExists, backupExists bool) bool {
+	return !dataExists || !backupExists
 }
 
 // removeConfirmedRestoreBackup removes n.config.dataDir's pre-restore
@@ -1910,7 +2286,52 @@ func (n *Node) removeConfirmedRestoreBackup() {
 	if _, err := os.Stat(backupDir); err != nil {
 		return
 	}
-	if err := os.RemoveAll(backupDir); err != nil {
+	if err := lifecycle.ValidateRestoreWorkParent(
+		filepath.Dir(n.config.dataDir),
+	); err != nil {
+		n.config.logger.Warn(
+			"kept pre-restore backup: data directory parent is not trusted",
+			"dir", backupDir,
+			"error", err,
+		)
+		return
+	}
+	recoveryDir := lifecycle.RestoreRecoveryDir(
+		n.config.dataDir + restoreStagingSuffix,
+	)
+	if _, err := os.Stat(recoveryDir); err == nil {
+		host, hostErr := internalplugins.NewHost()
+		if hostErr != nil {
+			n.config.logger.Warn(
+				"failed to build storage plugin host for restore cleanup",
+				"error", hostErr,
+			)
+			return
+		}
+		cleanupErr := lifecycle.RecoverInterruptedRestore(
+			context.Background(),
+			host,
+			recoveryDir,
+			n.config.dataDir,
+			n.restoreStorageConfig(),
+			true,
+		)
+		_ = host.Stop(context.Background())
+		if cleanupErr != nil {
+			n.config.logger.Warn(
+				"failed to reclaim the prior remote blob namespace",
+				"error", cleanupErr,
+			)
+			return
+		}
+	} else if !os.IsNotExist(err) {
+		n.config.logger.Warn(
+			"failed to inspect remote restore recovery directory",
+			"error", err,
+		)
+		return
+	}
+	if err := lifecycle.RemoveRestoreWorkDir(backupDir); err != nil {
 		n.config.logger.Warn(
 			"failed to remove confirmed pre-restore backup after startup",
 			"dir", backupDir,
@@ -1946,11 +2367,17 @@ func (n *Node) Truncate(
 ) (uint64, error) {
 	n.liveLifecycleMu.Lock()
 	defer n.liveLifecycleMu.Unlock()
+	n.networkingCoreMu.Lock()
+	defer n.networkingCoreMu.Unlock()
 	// Excludes a concurrent Snapshot too -- see snapshotMu's doc comment
 	// (node.go) for why Snapshot itself only takes this lock, not
 	// liveLifecycleMu.
 	n.snapshotMu.Lock()
 	defer n.snapshotMu.Unlock()
+
+	// The operation is about to change the chain the caught-up marker vouched
+	// for, and some of its failure paths stop the node without a rebuild.
+	n.removeCaughtUpMarker()
 
 	// See Restore's identical handling for why a quiesce/close-storage
 	// failure must still attempt reinitializeAndResume rather than just
@@ -2004,7 +2431,10 @@ func (n *Node) Truncate(
 	}
 
 	blocksRemoved, truncateErr := func() (uint64, error) {
-		deps := n.storageDependencies(n.config.dataDir)
+		deps, err := n.storageDependencies(n.config.dataDir)
+		if err != nil {
+			return 0, err
+		}
 		deps.PromRegistry = n.config.promRegistry
 		tmpRuntime, err := internalplugins.OpenDatabase(
 			ctx, n.databaseConfig(), n.storageSelections(), deps,
@@ -2041,6 +2471,26 @@ func (n *Node) Truncate(
 			)
 		}
 		tmpDB := tmpRuntime.Database
+		// The truncate's rollback reads the critical indexes a Mithril run
+		// this operation aborted left dropped; without them it scans the
+		// utxo table once per rolled-back transaction.
+		if err := repairPendingCriticalIndexes(
+			ctx, tmpDB, n.config.logger,
+		); err != nil {
+			return 0, fmt.Errorf(
+				"%w: %w", lifecycle.ErrTruncateNotStarted, err,
+			)
+		}
+
+		setOpts, closeSet, err := dblifecycle.TruncateOptions(
+			n.config.dataDir,
+		)
+		if err != nil {
+			return 0, fmt.Errorf(
+				"%w: %w", lifecycle.ErrTruncateNotStarted, err,
+			)
+		}
+		defer closeSet() //nolint:errcheck // the set is closed after its rollback committed
 
 		if pending, pendingErr := lifecycle.GetPendingTruncate(tmpDB); pendingErr != nil {
 			return 0, pendingErr
@@ -2052,14 +2502,29 @@ func (n *Node) Truncate(
 				0,
 				n.config.delegatorInactivityEnabled,
 				n.config.delegatorInactivity,
+				setOpts...,
 			)
 		}
 
-		block, err := dblifecycle.ResolveTarget(tmpDB, target)
+		block, err := dblifecycle.ResolveTarget(ctx, tmpDB, target)
 		if err != nil {
 			return 0, fmt.Errorf(
 				"%w: %w", lifecycle.ErrTruncateNotStarted, err,
 			)
+		}
+		// Before the ledger deletes the blocks. Nothing of the ledger has
+		// changed if this fails, so it is a refusal, not a partial truncate.
+		if err := n.rollbackIndexerForTruncate(ctx, tmpDB, block, setOpts...); err != nil {
+			return 0, fmt.Errorf(
+				"%w: %w", lifecycle.ErrTruncateNotStarted, err,
+			)
+		}
+		// Test seam: the one boundary a crash between the two truncate steps
+		// can fall on.
+		if n.afterIndexerRollback != nil {
+			if err := n.afterIndexerRollback(); err != nil {
+				return 0, err
+			}
 		}
 		return lifecycle.Truncate(
 			ctx,
@@ -2068,6 +2533,7 @@ func (n *Node) Truncate(
 			0,
 			n.config.delegatorInactivityEnabled,
 			n.config.delegatorInactivity,
+			setOpts...,
 		)
 	}()
 	// tmpDB's database.New registered its own Prometheus collectors under
@@ -2100,3 +2566,19 @@ func (n *Node) Truncate(
 // that interface's doc comment for why it's defined there, not imported
 // from here).
 var _ dblifecycle.LiveNode = (*Node)(nil)
+
+func (n *Node) genesisStakingEmpty() (bool, error) {
+	path, network, magic := "", n.config.network, n.config.networkMagic
+	if n.config.cfg != nil {
+		path = n.config.cfg.CardanoConfig
+		network = n.config.cfg.Network
+		magic = n.config.cfg.NetworkMagic
+	}
+	verified, err := internalplugins.ResolveGenesisStakingEmpty(
+		n.config.cardanoNodeConfig, path, network, magic,
+	)
+	if err != nil {
+		return false, fmt.Errorf("loading cardano node config: %w", err)
+	}
+	return verified, nil
+}
