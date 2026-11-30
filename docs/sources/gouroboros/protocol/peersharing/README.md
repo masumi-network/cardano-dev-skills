@@ -52,8 +52,37 @@ none.
 |---------|-------|-------------|
 | Busy state (server) | 60s (`BusyTimeout`) | Maximum time the client waits for `SharePeers` after sending `ShareRequest`. Per Ouroboros Network Spec Table 3.15. |
 
-The default is exposed as `peersharing.BusyTimeout`. The server's timeout can
-be overridden per connection via `peersharing.WithTimeout`.
+The default is exposed as `peersharing.BusyTimeout`. The client enforces it,
+since the server holds agency in Busy; it can be overridden per connection via
+`peersharing.WithTimeout`. The Idle state has no timeout, as in the
+specification: a server may wait for the next request indefinitely.
+
+## Size limits
+
+| Limit | Value | Applies to |
+|-------|-------|------------|
+| `MaxPendingMessageBytes` | 5,760 | Pending message bytes in the Idle and Busy states |
+| `MaxSharedPeers` | 230 | Addresses the server will put in one `SharePeers` |
+
+`MaxPendingMessageBytes` is the reference implementation's figure, used there
+both as the mini-protocol ingress queue (`peerSharingProtocolLimits`) and as
+the per-state codec size limit (`byteLimitsPeerSharing`): four 1440-byte TCP
+segments, one initial congestion window, so a request and its reply complete
+within a single round trip. The protocol framework refuses a received message
+above it and fails the protocol.
+
+`MaxSharedPeers` follows from that. A `PeerAddress` encodes to at most 25
+bytes in its IPv6 form (6-element array header, peer type, four `uint32` words
+at 5 bytes each, 3-byte port) and 10 bytes in its IPv4 form. A `SharePeers`
+message adds a 2-byte frame and, above 23 entries, a 2-byte array header, so
+230 maximum-size addresses encode to 5,754 bytes and 231 to 5,779. Because
+`Amount` is a `uint8`, a peer may ask for 255, whose maximum-size reply would
+encode to 6,379 bytes and exceed the limit.
+
+The client additionally rejects a `SharePeers` carrying more addresses than it
+asked for with `ErrTooManyPeersShared`. The protocol permits a shorter reply;
+a longer one is a protocol violation, and the reference implementation raises
+`PeerSharingProtocolViolation` in the same case.
 
 ## Handshake negotiation
 
@@ -79,7 +108,7 @@ disables peer sharing is `NoPeerSharing`.
 
 | Local advertised | Remote advertised | Client may send `ShareRequest`? | Server honours incoming `ShareRequest`? |
 |---|---|---|---|
-| any | NoPeerSharing | no — `ErrRemotePeerSharingDisabled` | yes (if local advertised active) |
+| any | NoPeerSharing | no — `ErrRemotePeerSharingDisabled` | empty `SharePeers` response; the negotiated mode is `NoPeerSharing` |
 | NoPeerSharing | active | no — would be a self-protocol violation; client should not be calling `GetPeers` | empty `SharePeers` response |
 | active | active | yes | yes |
 
@@ -108,14 +137,15 @@ Protocol-level option helpers (in
 | Option | Effect |
 |---|---|
 | `WithShareRequestFunc(fn)` | Required server-side callback. `fn(ctx, amount)` is invoked when a peer asks for up to `amount` peers; the returned slice (possibly nil) is sent back as `SharePeers`. |
-| `WithTimeout(d)` | Overrides the server's `BusyTimeout` (default 60s). |
+| `WithTimeout(d)` | Overrides how long the client waits in Busy for `SharePeers` (default `BusyTimeout`, 60s). |
 | `WithLocalDisabled(bool)` | Internal: set by the connection layer when the local node advertised NoPeerSharing. Exposed for tests. |
-| `WithRemoteDisabled(bool)` | Internal: set by the connection layer when the remote peer advertised NoPeerSharing. Exposed for tests. |
+| `WithRemoteDisabled(bool)` | Internal: set by the connection layer when the negotiated mode is NoPeerSharing (either side advertised it). Exposed for tests. |
 
-`ShareRequestFunc` is responsible for any per-request budget enforcement.
-gouroboros does not cap the `Amount` value or the size of the returned slice
-beyond the protocol's own `uint8` limit on `Amount`; operators that want to
-publish fewer peers should clamp inside the callback.
+`ShareRequestFunc` selects which peers to publish. The server clamps whatever
+the callback returns to the smaller of the requested `Amount` and
+`MaxSharedPeers`, so a longer slice publishes only its leading entries;
+operators that want to publish fewer peers, or to choose which ones, should
+clamp inside the callback. See [Size limits](#size-limits).
 
 ## Usage
 
@@ -196,14 +226,15 @@ The wire format depends on the negotiated handshake version:
 | 11, 12 | `[0, addrLE32, port]` (3 elements) | `[1, a1..a4, flowInfo, scopeId, port]` (8 elements) |
 | 13+ | `[0, addrLE32, port]` (3 elements) | `[1, a1..a4, port]` (6 elements) |
 
-`IP` is represented in little-endian 32-bit words on the wire, matching the
-Haskell reference implementation. The decoder accepts both v11/v12 and v13+
-IPv6 shapes.
+An IPv4 address is one little-endian 32-bit word. An IPv6 address is four
+big-endian 32-bit words (`::1` is `0, 0, 0, 1`), matching the reference
+`HostAddress6` encoding. The decoder accepts both v11/v12 and v13+ IPv6
+shapes.
 
 ## Notes
 
 - Nodes typically share only peers they have successfully connected to.
-- Responses may contain fewer peers than requested.
+- Responses may contain fewer peers than requested, but never more.
 - The protocol complements DNS-based discovery; it is not a replacement.
 - Privacy: the `Private` mode (v11/v12 only) is treated as "active" by
   gouroboros. Selection-policy semantics for that mode are not enforced here;
