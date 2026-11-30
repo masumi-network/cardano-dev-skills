@@ -15,15 +15,25 @@
 package dingo
 
 import (
+	"context"
+	"slices"
+
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	midnightindexer "github.com/blinklabs-io/dingo/midnight/indexer"
+	"github.com/blinklabs-io/dingo/plugin"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 // midnightIndexerActive is shared by initial startup and live reconstruction.
 // Indexer enablement is independent of the Midnight server's listener settings.
-func midnightIndexerActive(storageMode StorageMode, cfg MidnightConfig) bool {
-	return cfg.Enabled && storageMode.IsAPI()
+func midnightIndexerActive(
+	features []plugin.StorageFeature,
+	cfg MidnightConfig,
+) bool {
+	return cfg.Enabled &&
+		slices.Contains(features, plugin.StorageFeatureMidnight)
 }
 
 // midnightIndexerConfig preserves startup configuration during reconstruction.
@@ -32,7 +42,7 @@ func midnightIndexerActive(storageMode StorageMode, cfg MidnightConfig) bool {
 func (n *Node) midnightIndexerConfig() midnightindexer.Config {
 	return midnightindexer.Config{
 		EventBus:                n.eventBus,
-		Metadata:                n.db.Metadata(),
+		Metadata:                n.apiDatabase().Metadata(),
 		SlotTimer:               n.ledgerState,
 		Logger:                  n.config.logger,
 		PromRegistry:            n.config.promRegistry,
@@ -55,12 +65,36 @@ func (n *Node) midnightIndexerConfig() midnightindexer.Config {
 			}
 			return epoch.EpochId, nil
 		},
+		BlockTransactions: func(
+			ctx context.Context,
+			block models.Block,
+		) ([]lcommon.Transaction, error) {
+			return n.ledgerState.BlockTransactions(ctx, block)
+		},
+		BlockPayloads: func(
+			ctx context.Context,
+			block models.Block,
+		) (types.PayloadLocator, error) {
+			return n.ledgerState.CertifiedClosurePayloads(ctx, block)
+		},
 		BlockIterator: func(startSlot, endSlot uint64, fn func(models.Block) error) error {
 			return database.ForEachBlockInRangeDB(
+				n.ctx,
 				n.db,
 				startSlot,
 				endSlot,
-				fn,
+				func(block models.Block) error {
+					// ID zero identifies synthetic storage blobs, not chain blocks.
+					if block.ID == 0 {
+						return nil
+					}
+					return fn(block)
+				},
+			)
+		},
+		CanonicalBlockIterator: func(startIndex, endIndex uint64, fn func(models.Block) error) error {
+			return database.ForEachCanonicalBlockByIndexRangeDB(
+				n.ctx, n.db, startIndex, endIndex, fn,
 			)
 		},
 		// Read the applied ledger tip straight from metadata rather than
@@ -76,6 +110,20 @@ func (n *Node) midnightIndexerConfig() midnightindexer.Config {
 				return 0, err
 			}
 			return tip.Point.Slot, nil
+		},
+		LedgerTipBlock: func() (*models.Block, error) {
+			tip, err := n.db.GetTip(nil)
+			if err != nil {
+				return nil, err
+			}
+			if len(tip.Point.Hash) == 0 {
+				return nil, nil
+			}
+			block, err := database.BlockByPoint(n.ctx, n.db, tip.Point)
+			if err != nil {
+				return nil, err
+			}
+			return &block, nil
 		},
 		FatalErrorFunc: func(err error) {
 			n.config.logger.Error(
