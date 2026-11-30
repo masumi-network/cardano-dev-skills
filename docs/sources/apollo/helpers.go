@@ -14,6 +14,8 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
+
+	"github.com/Salvionied/apollo/v2/internal/scriptutil"
 )
 
 // Value represents an amount of ADA (in lovelace) with optional native assets.
@@ -409,6 +411,28 @@ func NewNativeScriptInvalidHereafter(slot uint64) (common.NativeScript, error) {
 	return nativeScriptFromInner(&inner)
 }
 
+// NativeScriptFromJSON parses a native script from the cardano-cli
+// simple-script JSON form, in which each script is an object whose "type" is
+// "sig" (with "keyHash"), "all" or "any" (with "scripts"), "atLeast" (with
+// "required" and "scripts"), or "after" or "before" (with "slot"). Scripts may
+// nest up to 64 levels.
+//
+// It applies only the checks the ledger needs to encode the script: a 28-byte
+// key hash, a slot where one is required, and an atLeast count no larger than
+// its script list. Unlike NewNativeScriptNofK, it accepts empty script lists
+// and a zero atLeast count, which are valid ledger scripts.
+func NativeScriptFromJSON(data []byte) (common.NativeScript, error) {
+	scriptCbor, err := scriptutil.NativeScriptCborFromJSON(data)
+	if err != nil {
+		return common.NativeScript{}, err
+	}
+	var ns common.NativeScript
+	if err := ns.UnmarshalCBOR(scriptCbor); err != nil {
+		return common.NativeScript{}, err
+	}
+	return ns, nil
+}
+
 func nativeScriptFromInner(inner any) (common.NativeScript, error) {
 	cborBytes, err := cbor.Encode(inner)
 	if err != nil {
@@ -593,6 +617,9 @@ func ComputeScriptDataHash(
 	if len(redeemers) == 0 && len(datums) == 0 {
 		return nil, nil
 	}
+	if len(redeemers) > 0 && len(costModels) == 0 {
+		return nil, errors.New("missing cost models for redeemers")
+	}
 
 	// An absent field 5 hashes as the empty Conway redeemer map 0xa0, which is
 	// what a nil map must not encode to (CBOR null).
@@ -620,6 +647,9 @@ func ComputeScriptDataHash(
 	usedVersions := make(map[uint]struct{})
 	numericCostModels := make(map[uint][]int64)
 	for lang, costs := range costModels {
+		if len(redeemers) > 0 && len(costs) == 0 {
+			return nil, fmt.Errorf("empty cost model for %s", lang)
+		}
 		var version uint
 		switch lang {
 		case "PlutusV1":
