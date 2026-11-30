@@ -40,6 +40,11 @@ Three tiers, from strongest to weakest guarantee:
    the reachability invariant, no-settlement-without-unanimity) and the
    on-chain coverage/safety theorems (non-stuckness, value conservation,
    bounded contest window) are closed Agda proofs over the abstract model.
+   The solvency invariant covers every close and contest redeemer, including
+   `CloseUsed` / `ContestUsed` through the signed applied accumulator. Full
+   fan-out pays exactly the owed set. A separate final-partial-fan-out theorem
+   proves that the final batch pays the whole remaining committed set;
+   intermediate partial fan-out steps remain outside the solvency relation.
    Multisignature unforgeability is *derived* from per-signature EUF-CMA plus
    the aggregation scheme's decomposition, not assumed monolithically.
 
@@ -48,6 +53,11 @@ Three tiers, from strongest to weakest guarantee:
    algebra), the accumulator laws (the KZG construction itself is not
    modelled), a small set of on-chain "search" postulates over the opaque
    value/key models, and the honest-behaviour premises of the security model.
+   The accumulator laws fix the full-set witness to the empty-set commitment
+   and require verified membership with that witness to distribute the whole
+   set, modelling H72/H73. Solvency also assumes honest construction of both
+   signed owed sets and per-step L2 value preservation; deriving these facts
+   from the off-chain ledger laws remains outside the proof.
    The PDF appendix section **"What the formalisation assumes"** inventories
    all of it; the reading rule is that `postulate` means assumption, everything
    else is proved.
@@ -71,21 +81,23 @@ Three tiers, from strongest to weakest guarantee:
      friends, `primTrustMe`, `REWRITE`, and the `OPTIONS` flags that switch off
      termination, positivity or coverage checking. Agda's own `--safe` would be
      the obvious tool and is unavailable, because `--safe` *bans postulates* and
-     this specification rests on 63 of them by design (and `--safe` is contagious
+     this specification rests on 66 of them by design (and `--safe` is contagious
      through imports, so nothing downstream of `Prelude` could carry it). The
-     enumerated list buys the same protection.
+     enumerated list detects changes to this declared trust base; it does not
+     remove the assumptions or turn the development into a `--safe` proof.
 
    It also gates which on-chain transitions the solvency argument reaches: every
    `*Valid` bundle must be consumed by a step or listed with the reason it is
    out of reach, so a new transition cannot narrow the theorem silently.
 
-The bridge direction is *completeness*: `ReferenceBridge.agda` proves that a
-spec-valid transaction makes the extracted checker accept, so a
-reference-reject implies a spec-reject. Joined with the agreement tests'
-`reference === validator`, a spec-valid transaction is accepted by the real
-validator and vice versa, modulo the documented mocks, each of which the
-tests exercise with real crypto (Ed25519 signatures, BLS/KZG pairings) in both
-accept and reject directions.
+The bridge direction is *completeness*: under its documented assumptions,
+`ReferenceBridge.agda` proves that a spec-valid transaction makes the extracted
+checker accept, so a reference rejection implies a spec rejection. It does not
+prove the converse. The agreement tests compare `reference === validator` on
+generated cases, including real-crypto accept and reject cases for the mocked
+operations (Ed25519 signatures and BLS/KZG pairings). This gives evidence of
+implementation agreement on those cases, not a proof that the validator and
+specification agree on every input.
 
 ## The extraction pipeline
 
@@ -140,14 +152,14 @@ Two layers bind the extracted spec to the real implementation:
   and `Hydra.OffChainLeaderSpec` (hydra-node) bind the extracted §6 handler
   decisions (snapshot-signing eligibility, decommit recording, deposit status,
   ack counting, contest eligibility, leader election) against the real
-  `HeadLogic.update` outcomes.
+  `Node.HeadLogic.update` outcomes.
 
 ## How do I ...
 
 | Task | What to do |
 | --- | --- |
-| Build the PDF | `nix build .#spec`, or `./build.sh` inside `nix develop` (output: `spec/_build/hydra-spec.pdf`) |
-| Type-check only | `agda src/Hydra/Protocol/Main.lagda.typ` in `spec/` |
+| Build the PDF | `nix build .#spec` from the repository root (output: `result/hydra-spec.pdf`), or `just spec` (output: `spec/_build/hydra-spec.pdf`) |
+| Type-check only | `agda src/Hydra/Protocol/Main.lagda.typ` in `spec/`, inside `nix develop .#spec` |
 | Change a validator condition | Update the section + `*Valid` bundle in `OnChain.lagda.typ`, mirror in `Reference.agda`, prove in `ReferenceBridge.agda`, `regenerate.sh`, extend the shim + `HeadValidatorAgreement`; see the checklist in [`spec/README.md`](https://github.com/cardano-scaling/hydra/tree/master/spec) |
 | Change a head-logic handler | Update the §6 arm (+ figure) in `OffChain.lagda.typ`, mirror in `OffChainReference.agda`, bind in the hydra-node agreement tests |
 | Change the datum shape | `HeadDatum` in `OnChain.lagda.typ` + `state-fields` in `diagrams.typ`; `check-refs.sh` catches constructor drift |
