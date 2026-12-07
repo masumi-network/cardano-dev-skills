@@ -24,6 +24,7 @@
 package ouroboros
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -48,12 +49,16 @@ import (
 	"github.com/blinklabs-io/gouroboros/protocol/localtxmonitor"
 	"github.com/blinklabs-io/gouroboros/protocol/localtxsubmission"
 	"github.com/blinklabs-io/gouroboros/protocol/peersharing"
+	"github.com/blinklabs-io/gouroboros/protocol/perasvotes"
 	"github.com/blinklabs-io/gouroboros/protocol/txsubmission"
 )
 
 const (
 	// Default connection timeout
 	DefaultConnectTimeout = 30 * time.Second
+	// DefaultHandshakeTimeout bounds the initial handshake during connection
+	// setup. It does not alter the protocol state timeouts.
+	DefaultHandshakeTimeout = 30 * time.Second
 )
 
 type ConnectionId = connection.ConnectionId
@@ -85,6 +90,7 @@ type Connection struct {
 	fullDuplex            bool
 	peerSharingEnabled    bool
 	queryMode             bool
+	handshakeTimeout      time.Duration
 	queryReplyVersionMap  protocol.ProtocolVersionMap
 	protocolMu            sync.RWMutex
 	protocolsReady        bool
@@ -102,6 +108,8 @@ type Connection struct {
 	leiosNotifyConfig       *leiosnotify.Config
 	leiosVotes              *leiosvotes.LeiosVotes
 	leiosVotesConfig        *leiosvotes.Config
+	perasVotes              *perasvotes.PerasVotes
+	perasVotesConfig        *perasvotes.Config
 	localStateQuery         *localstatequery.LocalStateQuery
 	localStateQueryConfig   *localstatequery.Config
 	localTxMonitor          *localtxmonitor.LocalTxMonitor
@@ -120,6 +128,28 @@ type Connection struct {
 	// muxerSegmentReadTimeout overrides the muxer's default segment-read
 	// timeout when non-nil; see WithMuxerSegmentReadTimeout.
 	muxerSegmentReadTimeout *time.Duration
+
+	// setupMu orders setupConnection's writes of doneChan and muxer against
+	// Close and shutdown, which can run on another goroutine while Dial is
+	// still setting up: shutdown either finds the muxer and stops it, or
+	// setup finds doneChan closed and creates none.
+	setupMu sync.Mutex
+	// closeRequested is set by Close, under setupMu, so that a Dial or
+	// setup that has not yet published doneChan gives up.
+	closeRequested bool
+	// beforeMuxerHook, when set by a test, runs in setupConnection after
+	// doneChan is published and before the muxer is created.
+	beforeMuxerHook func()
+	// trackMu orders goTracked's waitGroup.Go against shutdown's
+	// waitGroup.Wait; see goTracked.
+	trackMu sync.Mutex
+	// beforeProtocolErrorForwarderHook, when set by a test, runs in
+	// setupConnection after the handshake and before the protocol-error
+	// forwarder is started.
+	beforeProtocolErrorForwarderHook func()
+	// beforeHandshakeHook, when set by a test, runs in setupConnection after
+	// the muxer is created and before the handshake protocol is.
+	beforeHandshakeHook func()
 }
 
 // NewConnection returns a new Connection object with the specified options. If a connection is provided, the
@@ -128,6 +158,7 @@ func NewConnection(options ...ConnectionOptionFunc) (*Connection, error) {
 	c := &Connection{
 		protoErrorChan:        make(chan error, 10),
 		handshakeFinishedChan: make(chan any),
+		handshakeTimeout:      DefaultHandshakeTimeout,
 		connClosedChan:        make(chan struct{}),
 		// Create a discard logger to throw away logs. We do this so
 		// we don't have to add guards around every log operation if
@@ -137,6 +168,9 @@ func NewConnection(options ...ConnectionOptionFunc) (*Connection, error) {
 	// Apply provided options functions
 	for _, option := range options {
 		option(c)
+	}
+	if err := c.synchronizeByronSlotsPerEpoch(); err != nil {
+		return nil, err
 	}
 	if c.errorChan == nil {
 		c.errorChan = make(chan error, 10)
@@ -148,6 +182,45 @@ func NewConnection(options ...ConnectionOptionFunc) (*Connection, error) {
 		}
 	}
 	return c, nil
+}
+
+func (c *Connection) synchronizeByronSlotsPerEpoch() error {
+	var blockFetchSlots, chainSyncSlots uint64
+	if c.blockFetchConfig != nil {
+		blockFetchSlots = c.blockFetchConfig.ByronSlotsPerEpoch
+	}
+	if c.chainSyncConfig != nil {
+		chainSyncSlots = c.chainSyncConfig.ByronSlotsPerEpoch
+	}
+	if blockFetchSlots != 0 && chainSyncSlots != 0 &&
+		blockFetchSlots != chainSyncSlots {
+		return fmt.Errorf(
+			"conflicting Byron slots per epoch: BlockFetch=%d ChainSync=%d",
+			blockFetchSlots,
+			chainSyncSlots,
+		)
+	}
+	slotsPerEpoch := blockFetchSlots
+	if slotsPerEpoch == 0 {
+		slotsPerEpoch = chainSyncSlots
+	}
+	if slotsPerEpoch == 0 {
+		return nil
+	}
+	if c.blockFetchConfig == nil {
+		config, err := blockfetch.NewConfig()
+		if err != nil {
+			return fmt.Errorf("create BlockFetch config: %w", err)
+		}
+		c.blockFetchConfig = &config
+	}
+	if c.chainSyncConfig == nil {
+		config := chainsync.NewConfig()
+		c.chainSyncConfig = &config
+	}
+	c.blockFetchConfig.ByronSlotsPerEpoch = slotsPerEpoch
+	c.chainSyncConfig.ByronSlotsPerEpoch = slotsPerEpoch
+	return nil
 }
 
 // New is an alias to NewConnection for backward compatibility
@@ -167,10 +240,15 @@ func (c *Connection) Muxer() *muxer.Muxer {
 
 // ErrorChan returns the channel for asynchronous errors. A channel created by
 // the Connection is closed during shutdown; a channel supplied with
-// WithErrorChan remains open and caller-owned. Delivery is non-blocking. A
-// supplied channel should have capacity of at least one for reliable delivery
-// while the connection is active; errors may be dropped when the channel is
-// full or has no receiver ready.
+// WithErrorChan remains open and caller-owned. A connection delivers at most
+// one error: the muxer or mini-protocol error that began its shutdown, sent
+// once that shutdown has begun (the ConnectionDoneChan of every callback
+// context is closed by then). A shutdown begun by Close, by a failed Dial or
+// New (which return their error instead), or by the peer closing while every
+// mini-protocol is idle delivers none, even if another error races it.
+// Delivery is non-blocking. A supplied channel should have capacity of at
+// least one for reliable delivery while the connection is active; the error
+// is dropped when the channel is full or has no receiver ready.
 func (c *Connection) ErrorChan() chan error {
 	return c.errorChan
 }
@@ -190,29 +268,96 @@ func (c *Connection) DialTimeout(
 	address string,
 	timeout time.Duration,
 ) error {
-	if c.conn != nil {
+	c.setupMu.Lock()
+	established, closed := c.conn != nil, c.closeRequested
+	c.setupMu.Unlock()
+	if established {
 		return errors.New("a connection was already established")
+	}
+	if closed {
+		return errConnectionClosed
 	}
 	conn, err := net.DialTimeout(proto, address, timeout)
 	if err != nil {
 		return err
 	}
-	c.conn = conn
+	c.setupMu.Lock()
+	closed = c.closeRequested
+	if !closed {
+		c.conn = conn
+	}
+	c.setupMu.Unlock()
+	if closed {
+		_ = conn.Close()
+		return errConnectionClosed
+	}
 	if err := c.setupConnection(); err != nil {
 		return err
 	}
 	return nil
 }
 
-// Close will shutdown the Ouroboros connection
-func (c *Connection) Close() error {
-	if c.doneChan == nil {
+// Close shuts down the Ouroboros connection and waits for it to finish. It
+// tears down whatever has been set up, even while Dial or New is still
+// setting the connection up, and a later Dial fails.
+//
+// Close signals shutdown at once. It then waits until every mini-protocol
+// goroutine and every muxer goroutine has returned, so that no callback runs
+// after it returns: a callback that does not return when its protocol's
+// StopChan closes holds Close until it does. When ctx is the Context of a
+// mini-protocol CallbackContext of this connection, Close does not wait for
+// the goroutines of the protocol instance that made the callback, one of
+// which is running it, nor for those of another instance whose callback is
+// also in Close, which would wait for it in turn; it still waits for every
+// other one. Any number of callbacks may close at once: the connection is
+// torn down once and every one of them returns. If ctx is done first, Close
+// returns ctx.Err() and shutdown still proceeds.
+//
+// When ctx is the muxer's CallbackContext, which a muxer Metrics callback
+// passes, Close signals shutdown and returns without waiting for it: the
+// shutdown waits for the muxer's goroutines, one of which runs the callback.
+func (c *Connection) Close(ctx context.Context) error {
+	owner := protocol.CallbackOwner(ctx)
+	c.setupMu.Lock()
+	c.closeRequested = true
+	doneChan, conn, m := c.doneChan, c.conn, c.muxer
+	c.setupMu.Unlock()
+	if doneChan == nil {
+		// Setup has not begun; it sees closeRequested and gives up.
+		if conn != nil {
+			_ = conn.Close()
+		}
 		return nil
+	}
+	if m != nil && muxer.CallbackOwner(ctx) == m {
+		c.requestClose()
+		return nil
+	}
+	excused := false
+	if m != nil && owner != nil {
+		// A callback closing its own connection must not be waited for by
+		// the shutdown it is waiting for. An owner with no loop on this
+		// muxer, such as another connection's callback, excuses nothing.
+		excused = m.ExcuseProtocolLoops(owner)
 	}
 	c.requestClose()
 	// Wait until all connection-owned goroutines have stopped. After this
 	// returns, a caller may safely close a channel supplied with WithErrorChan.
-	<-c.connClosedChan
+	select {
+	case <-c.connClosedChan:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if m != nil {
+		if !excused {
+			// Shutdown did not wait for loops whose callback is in
+			// Close; a Close from outside a callback waits for them too.
+			return m.WaitProtocolLoopsExcept(ctx, nil)
+		}
+		// Not the excused loops: each runs a callback in Close, and two
+		// such callbacks waiting for each other never return.
+		return m.WaitProtocolLoops(ctx)
+	}
 	return nil
 }
 
@@ -245,19 +390,27 @@ func (c *Connection) KeepAlive() *keepalive.KeepAlive {
 	return c.keepAlive
 }
 
-// LeiosFetch returns the leios-fetch protocol handler
+// LeiosFetch returns the configured LeiosFetch protocol handler, or nil when
+// LeiosFetch was not enabled with WithLeiosFetchConfig.
 func (c *Connection) LeiosFetch() *leiosfetch.LeiosFetch {
 	return c.leiosFetch
 }
 
-// LeiosNotify returns the leios-notify protocol handler
+// LeiosNotify returns the configured LeiosNotify protocol handler, or nil when
+// LeiosNotify was not enabled with WithLeiosNotifyConfig.
 func (c *Connection) LeiosNotify() *leiosnotify.LeiosNotify {
 	return c.leiosNotify
 }
 
-// LeiosVotes returns the leios-votes protocol handler
+// LeiosVotes returns the configured LeiosVotes protocol handler, or nil when
+// LeiosVotes was not enabled with WithLeiosVotesConfig.
 func (c *Connection) LeiosVotes() *leiosvotes.LeiosVotes {
 	return c.leiosVotes
+}
+
+// PerasVotes returns the Peras vote-diffusion protocol handler, when enabled.
+func (c *Connection) PerasVotes() *perasvotes.PerasVotes {
+	return c.perasVotes
 }
 
 // LocalStateQuery returns the local-state-query protocol handler
@@ -319,11 +472,27 @@ func (c *Connection) shutdown() {
 	// connClosedChan/errorChan closes (txtop#287). Guard with sync.Once so
 	// the cleanup remains idempotent regardless of who races whom.
 	c.onceShutdown.Do(func() {
+		c.stopProtocols()
 		// Gracefully stop the muxer
-		if c.muxer != nil {
-			c.muxer.Stop()
+		c.setupMu.Lock()
+		m, conn := c.muxer, c.conn
+		c.setupMu.Unlock()
+		if m != nil {
+			// Stop returns once the muxer's goroutines, which run the
+			// Metrics callbacks, have returned and its error channel is
+			// closed.
+			_ = m.Stop(context.Background())
+			// Every protocol is stopped and the muxer is closed, so the
+			// loops leave once their callbacks return.
+			m.CloseProtocolLoops()
+			_ = m.WaitProtocolLoops(context.Background())
+		} else if conn != nil {
+			// Close came after doneChan and before the muxer; setup's guard
+			// also closes conn, but only once setup resumes.
+			_ = conn.Close()
 		}
 		// Wait for other goroutines to finish
+		c.fenceTracked()
 		c.waitGroup.Wait()
 		// Signal shutdown only on the channel created by this connection.
 		// A channel supplied with WithErrorChan remains caller-owned.
@@ -336,14 +505,59 @@ func (c *Connection) shutdown() {
 	})
 }
 
-// forwardError attempts immediate best-effort delivery without allowing a full
-// or undrained consumer channel to prevent connection shutdown.
-func (c *Connection) forwardError(err error) {
+// goTracked runs f on a goroutine that shutdown waits for, unless shutdown
+// has begun. A WaitGroup.Add from zero must happen before the Wait it is
+// meant to delay (sync.WaitGroup), and doneChan can close at any point of
+// setupConnection: a forwarder started after shutdown's Wait is joined by
+// nothing, and once errorChan is closed, forwarding a queued error would
+// send on it. Checking doneChan and calling Go under trackMu, which
+// shutdown takes after doneChan is closed and before Wait, starts every
+// tracked goroutine either before the Wait or not at all.
+func (c *Connection) goTracked(f func()) {
+	c.trackMu.Lock()
+	defer c.trackMu.Unlock()
 	select {
-	case c.errorChan <- err:
 	case <-c.doneChan:
+		return
 	default:
 	}
+	c.waitGroup.Go(f)
+}
+
+// fenceTracked returns once every goTracked call that began before doneChan
+// was closed has finished; any later call sees doneChan closed and starts
+// nothing. shutdown calls it before waitGroup.Wait.
+func (c *Connection) fenceTracked() {
+	c.trackMu.Lock()
+	defer c.trackMu.Unlock()
+}
+
+var errConnectionClosed = errors.New("connection closed")
+
+// signalOnly is an already-cancelled context. A Stop given it signals
+// shutdown and returns without waiting.
+var signalOnly = func() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}()
+
+// closeWithError begins shutdown with err as its cause. Only the call that
+// closes doneChan delivers its error: once shutdown has begun, for any
+// reason, a later error is a consequence of it and is dropped. doneChan
+// closes first, so a consumer woken by the error finds every callback's
+// ConnectionDoneChan already closed. The send is non-blocking, so a full or
+// undrained consumer channel cannot hold up shutdown. Only the tracked
+// forwarders call this: shutdown closes an owned errorChan after waiting for
+// them, so the send cannot meet a closed channel.
+func (c *Connection) closeWithError(err error) {
+	c.onceClose.Do(func() {
+		close(c.doneChan)
+		select {
+		case c.errorChan <- err:
+		default:
+		}
+	})
 }
 
 // allProtocolsIdle returns true if every active protocol is in a terminal or
@@ -359,7 +573,119 @@ func (c *Connection) allProtocolsIdle() bool {
 	if !c.protocolsReady {
 		return false
 	}
+	protocols := c.protocolInstancesLocked()
+	for _, p := range protocols {
+		if p != nil && !p.IsInTerminalOrIdleState() {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Connection) stopProtocols() {
+	c.protocolMu.RLock()
+	protocols := c.protocolInstancesLocked()
+	restarting := c.restartingServersLocked()
+	var notificationServer *localmessagenotification.Server
+	if c.localMessageNotification != nil {
+		notificationServer = c.localMessageNotification.Server
+	}
+	c.protocolMu.RUnlock()
+
+	// Every Stop here only signals: the loops are waited for once the muxer
+	// is stopped too, and a protocol's callback may need another protocol
+	// to stop before it returns.
+	if notificationServer != nil {
+		_ = notificationServer.Stop(signalOnly)
+	}
+	// A server that restarts after MsgDone replaces its protocol instance,
+	// so stopping the instance read above does not stop a restart already
+	// in progress. Only the server's own Stop does.
+	for _, s := range restarting {
+		_ = s.Stop(signalOnly)
+	}
+	for _, p := range protocols {
+		if p != nil {
+			_ = p.Stop(signalOnly)
+		}
+	}
+}
+
+// restartingServersLocked returns the constructed servers that replace their
+// protocol instance after MsgDone. The caller must hold c.protocolMu for
+// reading.
+func (c *Connection) restartingServersLocked() []interface {
+	Stop(context.Context) error
+} {
+	servers := make([]interface {
+		Stop(context.Context) error
+	}, 0, 8)
+	if c.chainSync != nil && c.chainSync.Server != nil {
+		servers = append(servers, c.chainSync.Server)
+	}
+	if c.keepAlive != nil && c.keepAlive.Server != nil {
+		servers = append(servers, c.keepAlive.Server)
+	}
+	if c.blockFetch != nil && c.blockFetch.Server != nil {
+		servers = append(servers, c.blockFetch.Server)
+	}
+	if c.txSubmission != nil && c.txSubmission.Server != nil {
+		servers = append(servers, c.txSubmission.Server)
+	}
+	if c.peerSharing != nil && c.peerSharing.Server != nil {
+		servers = append(servers, c.peerSharing.Server)
+	}
+	if c.localStateQuery != nil && c.localStateQuery.Server != nil {
+		servers = append(servers, c.localStateQuery.Server)
+	}
+	if c.leiosNotify != nil && c.leiosNotify.Server != nil {
+		servers = append(servers, c.leiosNotify.Server)
+	}
+	if c.leiosFetch != nil && c.leiosFetch.Server != nil {
+		servers = append(servers, c.leiosFetch.Server)
+	}
+	if c.leiosVotes != nil && c.leiosVotes.Server != nil {
+		servers = append(servers, c.leiosVotes.Server)
+	}
+	if c.localTxMonitor != nil && c.localTxMonitor.Server != nil {
+		servers = append(servers, c.localTxMonitor.Server)
+	}
+	if c.localTxSubmission != nil && c.localTxSubmission.Server != nil {
+		servers = append(servers, c.localTxSubmission.Server)
+	}
+	if c.perasVotes != nil && c.perasVotes.Server != nil {
+		servers = append(servers, c.perasVotes.Server)
+	}
+	if c.localMessageSubmission != nil &&
+		c.localMessageSubmission.Server != nil {
+		servers = append(servers, c.localMessageSubmission.Server)
+	}
+	return servers
+}
+
+func (c *Connection) lockProtocolSetup() error {
+	c.protocolMu.Lock()
+	select {
+	case <-c.doneChan:
+		c.protocolMu.Unlock()
+		return errors.New("connection shutting down")
+	default:
+		return nil
+	}
+}
+
+// protocolInstancesLocked returns the protocols constructed for this
+// connection. The caller must hold c.protocolMu for reading.
+func (c *Connection) protocolInstancesLocked() []*protocol.Protocol {
 	protocols := make([]*protocol.Protocol, 0)
+	if c.handshake != nil {
+		if c.handshake.Client != nil {
+			protocols = append(protocols, c.handshake.Client.Protocol)
+		}
+		if c.handshake.Server != nil {
+			protocols = append(protocols, c.handshake.Server.Protocol)
+		}
+	}
 	if c.chainSync != nil {
 		if c.chainSync.Client != nil {
 			protocols = append(protocols, c.chainSync.Client.ProtocolInstance())
@@ -370,18 +696,30 @@ func (c *Connection) allProtocolsIdle() bool {
 	}
 	if c.blockFetch != nil {
 		if c.blockFetch.Client != nil {
-			protocols = append(protocols, c.blockFetch.Client.ProtocolInstance())
+			protocols = append(
+				protocols,
+				c.blockFetch.Client.ProtocolInstance(),
+			)
 		}
 		if c.blockFetch.Server != nil {
-			protocols = append(protocols, c.blockFetch.Server.ProtocolInstance())
+			protocols = append(
+				protocols,
+				c.blockFetch.Server.ProtocolInstance(),
+			)
 		}
 	}
 	if c.txSubmission != nil {
 		if c.txSubmission.Client != nil {
-			protocols = append(protocols, c.txSubmission.Client.ProtocolInstance())
+			protocols = append(
+				protocols,
+				c.txSubmission.Client.ProtocolInstance(),
+			)
 		}
 		if c.txSubmission.Server != nil {
-			protocols = append(protocols, c.txSubmission.Server.ProtocolInstance())
+			protocols = append(
+				protocols,
+				c.txSubmission.Server.ProtocolInstance(),
+			)
 		}
 	}
 	if c.keepAlive != nil {
@@ -389,7 +727,7 @@ func (c *Connection) allProtocolsIdle() bool {
 			protocols = append(protocols, c.keepAlive.Client.Protocol)
 		}
 		if c.keepAlive.Server != nil {
-			protocols = append(protocols, c.keepAlive.Server.Protocol)
+			protocols = append(protocols, c.keepAlive.Server.ProtocolInstance())
 		}
 	}
 	if c.localStateQuery != nil {
@@ -397,7 +735,10 @@ func (c *Connection) allProtocolsIdle() bool {
 			protocols = append(protocols, c.localStateQuery.Client.Protocol)
 		}
 		if c.localStateQuery.Server != nil {
-			protocols = append(protocols, c.localStateQuery.Server.Protocol)
+			protocols = append(
+				protocols,
+				c.localStateQuery.Server.ProtocolInstance(),
+			)
 		}
 	}
 	if c.localTxSubmission != nil {
@@ -405,7 +746,10 @@ func (c *Connection) allProtocolsIdle() bool {
 			protocols = append(protocols, c.localTxSubmission.Client.Protocol)
 		}
 		if c.localTxSubmission.Server != nil {
-			protocols = append(protocols, c.localTxSubmission.Server.Protocol)
+			protocols = append(
+				protocols,
+				c.localTxSubmission.Server.ProtocolInstance(),
+			)
 		}
 	}
 	if c.localTxMonitor != nil {
@@ -413,7 +757,10 @@ func (c *Connection) allProtocolsIdle() bool {
 			protocols = append(protocols, c.localTxMonitor.Client.Protocol)
 		}
 		if c.localTxMonitor.Server != nil {
-			protocols = append(protocols, c.localTxMonitor.Server.Protocol)
+			protocols = append(
+				protocols,
+				c.localTxMonitor.Server.ProtocolInstance(),
+			)
 		}
 	}
 	if c.peerSharing != nil {
@@ -421,7 +768,10 @@ func (c *Connection) allProtocolsIdle() bool {
 			protocols = append(protocols, c.peerSharing.Client.Protocol)
 		}
 		if c.peerSharing.Server != nil {
-			protocols = append(protocols, c.peerSharing.Server.ProtocolInstance())
+			protocols = append(
+				protocols,
+				c.peerSharing.Server.ProtocolInstance(),
+			)
 		}
 	}
 	if c.leiosNotify != nil {
@@ -429,7 +779,10 @@ func (c *Connection) allProtocolsIdle() bool {
 			protocols = append(protocols, c.leiosNotify.Client.Protocol)
 		}
 		if c.leiosNotify.Server != nil {
-			protocols = append(protocols, c.leiosNotify.Server.ProtocolInstance())
+			protocols = append(
+				protocols,
+				c.leiosNotify.Server.ProtocolInstance(),
+			)
 		}
 	}
 	if c.leiosFetch != nil {
@@ -437,7 +790,10 @@ func (c *Connection) allProtocolsIdle() bool {
 			protocols = append(protocols, c.leiosFetch.Client.Protocol)
 		}
 		if c.leiosFetch.Server != nil {
-			protocols = append(protocols, c.leiosFetch.Server.ProtocolInstance())
+			protocols = append(
+				protocols,
+				c.leiosFetch.Server.ProtocolInstance(),
+			)
 		}
 	}
 	if c.leiosVotes != nil {
@@ -445,31 +801,52 @@ func (c *Connection) allProtocolsIdle() bool {
 			protocols = append(protocols, c.leiosVotes.Client.Protocol)
 		}
 		if c.leiosVotes.Server != nil {
-			protocols = append(protocols, c.leiosVotes.Server.ProtocolInstance())
+			protocols = append(
+				protocols,
+				c.leiosVotes.Server.ProtocolInstance(),
+			)
+		}
+	}
+	if c.perasVotes != nil {
+		if c.perasVotes.Client != nil {
+			protocols = append(protocols, c.perasVotes.Client.Protocol)
+		}
+		if c.perasVotes.Server != nil {
+			protocols = append(
+				protocols,
+				c.perasVotes.Server.ProtocolInstance(),
+			)
 		}
 	}
 	if c.localMessageSubmission != nil {
 		if c.localMessageSubmission.Client != nil {
-			protocols = append(protocols, c.localMessageSubmission.Client.Protocol)
+			protocols = append(
+				protocols,
+				c.localMessageSubmission.Client.Protocol,
+			)
 		}
 		if c.localMessageSubmission.Server != nil {
-			protocols = append(protocols, c.localMessageSubmission.Server.Protocol)
+			protocols = append(
+				protocols,
+				c.localMessageSubmission.Server.ProtocolInstance(),
+			)
 		}
 	}
 	if c.localMessageNotification != nil {
 		if c.localMessageNotification.Client != nil {
-			protocols = append(protocols, c.localMessageNotification.Client.Protocol)
+			protocols = append(
+				protocols,
+				c.localMessageNotification.Client.Protocol,
+			)
 		}
 		if c.localMessageNotification.Server != nil {
-			protocols = append(protocols, c.localMessageNotification.Server.Protocol)
+			protocols = append(
+				protocols,
+				c.localMessageNotification.Server.ProtocolInstance(),
+			)
 		}
 	}
-	for _, p := range protocols {
-		if p != nil && !p.IsInTerminalOrIdleState() {
-			return false
-		}
-	}
-	return true
+	return protocols
 }
 
 // setupConnection establishes the muxer, configures and starts the handshake process, and initializes
@@ -488,17 +865,36 @@ func (c *Connection) setupConnection() error {
 		return errors.New("WithDMQ and WithNodeToNode are mutually exclusive")
 	}
 	// Start Goroutine to shutdown when doneChan is closed
-	c.doneChan = make(chan any)
+	doneChan := make(chan any)
+	c.setupMu.Lock()
+	c.doneChan = doneChan
+	closeRequested := c.closeRequested
+	c.setupMu.Unlock()
 	go func() {
-		<-c.doneChan
+		<-doneChan
 		c.shutdown()
 	}()
+	if closeRequested {
+		c.requestClose()
+	}
+	if c.beforeMuxerHook != nil {
+		c.beforeMuxerHook()
+	}
 	// Populate connection ID
 	c.id = ConnectionId{
 		LocalAddr:  c.conn.LocalAddr(),
 		RemoteAddr: c.conn.RemoteAddr(),
 	}
-	// Create muxer instance
+	// Create muxer instance, unless a Close has already begun shutdown,
+	// which would not see a muxer created after it read c.muxer.
+	c.setupMu.Lock()
+	select {
+	case <-doneChan:
+		c.setupMu.Unlock()
+		_ = c.conn.Close()
+		return fmt.Errorf("connection shutdown initiated: %w", io.EOF)
+	default:
+	}
 	if c.muxerSegmentReadTimeout != nil {
 		c.muxer = muxer.NewWithSegmentReadTimeout(
 			c.conn,
@@ -507,8 +903,9 @@ func (c *Connection) setupConnection() error {
 	} else {
 		c.muxer = muxer.New(c.conn)
 	}
+	c.setupMu.Unlock()
 	// Start Goroutine to pass along errors from the muxer
-	c.waitGroup.Go(func() {
+	c.goTracked(func() {
 		select {
 		case <-c.doneChan:
 			return
@@ -530,13 +927,11 @@ func (c *Connection) setupConnection() error {
 			}
 			if errors.As(err, &connErr) {
 				// Pass through ConnectionClosedError from muxer
-				c.forwardError(err)
+				c.closeWithError(err)
 			} else {
 				// Wrap error message to denote it comes from the muxer
-				c.forwardError(fmt.Errorf("muxer error: %w", err))
+				c.closeWithError(fmt.Errorf("muxer error: %w", err))
 			}
-			// Close connection on muxer errors
-			c.requestClose()
 		}
 	})
 	protoOptions := protocol.ProtocolOptions{
@@ -570,12 +965,13 @@ func (c *Connection) setupConnection() error {
 			c.queryMode,
 		)
 	} else {
-		protoVersions = protocol.GetProtocolVersionMap(
+		protoVersions = protocol.GetProtocolVersionMapWithPerasSupport(
 			protoOptions.Mode,
 			c.networkMagic,
 			handshakeDiffusionMode,
 			c.peerSharingEnabled,
 			c.queryMode,
+			c.perasVotesConfig != nil,
 		)
 	}
 	// Perform handshake
@@ -584,6 +980,16 @@ func (c *Connection) setupConnection() error {
 		handshake.WithProtocolVersionMap(protoVersions),
 		handshake.WithFinishedFunc(
 			func(ctx handshake.CallbackContext, version uint16, versionData protocol.VersionData) error {
+				// Only a query reply finishes without a negotiated version,
+				// and mini-protocols are not started in query mode.
+				knownVersion := protocol.GetProtocolVersion(version).
+					NewVersionDataFromCborFunc != nil
+				if !c.queryMode && (!knownVersion || versionData == nil) {
+					return fmt.Errorf(
+						"handshake finished without an accepted version: %d",
+						version,
+					)
+				}
 				c.handshakeVersion = version
 				c.handshakeVersionData = versionData
 				if c.useNodeToNodeProto && versionData != nil {
@@ -602,7 +1008,18 @@ func (c *Connection) setupConnection() error {
 			},
 		),
 	)
+	if c.beforeHandshakeHook != nil {
+		c.beforeHandshakeHook()
+	}
+	// shutdown reads c.handshake under protocolMu. Publishing it there,
+	// after checking doneChan, orders the two: shutdown either finds the
+	// handshake and stops it, or setup finds doneChan closed and creates
+	// none, instead of starting one that nothing stops.
+	if err := c.lockProtocolSetup(); err != nil {
+		return fmt.Errorf("connection shutdown initiated: %w", io.EOF)
+	}
 	c.handshake = handshake.New(protoOptions, &handshakeConfig)
+	c.protocolMu.Unlock()
 	if c.server {
 		c.handshake.Server.Start()
 	} else {
@@ -610,16 +1027,27 @@ func (c *Connection) setupConnection() error {
 	}
 	c.muxer.StartOnce()
 	// Wait for handshake completion or error
+	handshakeTimer := time.NewTimer(c.handshakeTimeout)
+	defer handshakeTimer.Stop()
 	select {
 	case <-c.doneChan:
-		// Return an error if we're shutting down
+		// Wait for the teardown, as the other cases do: it joins the
+		// handshake's loops, so FinishedFunc cannot write handshakeVersion
+		// after Dial has returned.
+		_ = c.Close(context.Background())
 		return fmt.Errorf("connection shutdown initiated: %w", io.EOF)
 	case err := <-c.protoErrorChan:
 		// Shutdown the connection and return the error
-		c.Close()
+		_ = c.Close(context.Background())
 		return err
 	case <-c.handshakeFinishedChan:
 		// This is purposely empty, but we need this case to break out when this channel is closed
+	case <-handshakeTimer.C:
+		_ = c.Close(context.Background())
+		return fmt.Errorf(
+			"handshake did not complete within %s",
+			c.handshakeTimeout,
+		)
 	}
 	// In query mode, the connection is terminated after the query reply. Return without
 	// setting up any mini-protocols.
@@ -628,8 +1056,11 @@ func (c *Connection) setupConnection() error {
 	}
 	// Provide the negotiated protocol version to the various mini-protocols
 	protoOptions.Version = c.handshakeVersion
+	if c.beforeProtocolErrorForwarderHook != nil {
+		c.beforeProtocolErrorForwarderHook()
+	}
 	// Start Goroutine to pass along errors from the mini-protocols
-	c.waitGroup.Go(func() {
+	c.goTracked(func() {
 		select {
 		case <-c.doneChan:
 			// Return if we're shutting down
@@ -639,18 +1070,25 @@ func (c *Connection) setupConnection() error {
 			if !ok {
 				return
 			}
-			c.forwardError(fmt.Errorf("protocol error: %w", err))
-			// Close connection on mini-protocol errors
-			c.requestClose()
+			c.closeWithError(fmt.Errorf("protocol error: %w", err))
 		}
 	})
 	// Configure the relevant mini-protocols
 	if c.useNodeToNodeProto {
 		versionNtN := protocol.GetProtocolVersion(c.handshakeVersion)
 		protoOptions.Mode = protocol.ProtocolModeNodeToNode
-		c.protocolMu.Lock()
+		if err := c.lockProtocolSetup(); err != nil {
+			return err
+		}
 		c.chainSync = chainsync.New(protoOptions, c.chainSyncConfig)
-		c.blockFetch = blockfetch.New(protoOptions, c.blockFetchConfig)
+		blockFetchConfig := c.blockFetchConfig
+		if blockFetchConfig != nil {
+			cfg := *blockFetchConfig
+			cfg.CompressionEnabled = cfg.CompressionEnabled &&
+				versionNtN.EnableDijkstraEra
+			blockFetchConfig = &cfg
+		}
+		c.blockFetch = blockfetch.New(protoOptions, blockFetchConfig)
 		c.txSubmission = txsubmission.New(protoOptions, c.txSubmissionConfig)
 		if versionNtN.EnableKeepAliveProtocol {
 			c.keepAlive = keepalive.New(protoOptions, c.keepAliveConfig)
@@ -677,9 +1115,22 @@ func (c *Connection) setupConnection() error {
 				!c.handshakeVersionData.PeerSharing()
 			c.peerSharing = peersharing.New(protoOptions, &psCfg)
 		}
-		c.leiosNotify = leiosnotify.New(protoOptions, c.leiosNotifyConfig)
-		c.leiosFetch = leiosfetch.New(protoOptions, c.leiosFetchConfig)
-		c.leiosVotes = leiosvotes.New(protoOptions, c.leiosVotesConfig)
+		if c.leiosNotifyConfig != nil {
+			c.leiosNotify = leiosnotify.New(protoOptions, c.leiosNotifyConfig)
+		}
+		if c.leiosFetchConfig != nil {
+			c.leiosFetch = leiosfetch.New(protoOptions, c.leiosFetchConfig)
+		}
+		if c.leiosVotesConfig != nil {
+			c.leiosVotes = leiosvotes.New(protoOptions, c.leiosVotesConfig)
+		}
+		if c.perasVotesConfig != nil {
+			if versionData, ok := c.handshakeVersionData.(interface {
+				PerasSupported() bool
+			}); ok && versionData.PerasSupported() {
+				c.perasVotes = perasvotes.New(protoOptions, c.perasVotesConfig)
+			}
+		}
 		c.protocolsReady = true
 		c.protocolMu.Unlock()
 		// Register server protocols early to avoid race conditions where messages arrive
@@ -693,9 +1144,18 @@ func (c *Connection) setupConnection() error {
 			if c.peerSharing != nil {
 				c.peerSharing.Server.EnsureRegistered()
 			}
-			c.leiosNotify.Server.EnsureRegistered()
-			c.leiosFetch.Server.EnsureRegistered()
-			c.leiosVotes.Server.EnsureRegistered()
+			if c.leiosNotify != nil {
+				c.leiosNotify.Server.EnsureRegistered()
+			}
+			if c.leiosFetch != nil {
+				c.leiosFetch.Server.EnsureRegistered()
+			}
+			if c.leiosVotes != nil {
+				c.leiosVotes.Server.EnsureRegistered()
+			}
+			if c.perasVotes != nil {
+				c.perasVotes.Server.ProtocolInstance().EnsureRegistered()
+			}
 		}
 		// Start protocols
 		if !c.delayProtocolStart {
@@ -709,9 +1169,18 @@ func (c *Connection) setupConnection() error {
 				if c.peerSharing != nil {
 					c.peerSharing.Client.Start()
 				}
-				c.leiosNotify.Client.Start()
-				c.leiosFetch.Client.Start()
-				c.leiosVotes.Client.Start()
+				if c.leiosNotify != nil {
+					c.leiosNotify.Client.Start()
+				}
+				if c.leiosFetch != nil {
+					c.leiosFetch.Client.Start()
+				}
+				if c.leiosVotes != nil {
+					c.leiosVotes.Client.Start()
+				}
+				if c.perasVotes != nil {
+					c.perasVotes.Client.Start()
+				}
 			}
 			if (c.fullDuplex && handshakeFullDuplex) || c.server {
 				c.blockFetch.Server.Start()
@@ -723,9 +1192,18 @@ func (c *Connection) setupConnection() error {
 				if c.peerSharing != nil {
 					c.peerSharing.Server.Start()
 				}
-				c.leiosNotify.Server.Start()
-				c.leiosFetch.Server.Start()
-				c.leiosVotes.Server.Start()
+				if c.leiosNotify != nil {
+					c.leiosNotify.Server.Start()
+				}
+				if c.leiosFetch != nil {
+					c.leiosFetch.Server.Start()
+				}
+				if c.leiosVotes != nil {
+					c.leiosVotes.Server.Start()
+				}
+				if c.perasVotes != nil {
+					c.perasVotes.Server.Start()
+				}
 			}
 		}
 	} else if c.useDMQProtocol {
@@ -733,7 +1211,9 @@ func (c *Connection) setupConnection() error {
 		// LocalMessageNotification (proto 15) are valid on this
 		// connection. No chain-sync, no localTxSubmission, etc.
 		protoOptions.Mode = protocol.ProtocolModeNodeToClient
-		c.protocolMu.Lock()
+		if err := c.lockProtocolSetup(); err != nil {
+			return err
+		}
 		c.localMessageSubmission = localmessagesubmission.New(
 			protoOptions,
 			c.localMessageSubmissionConfig,
@@ -763,7 +1243,9 @@ func (c *Connection) setupConnection() error {
 	} else {
 		versionNtC := protocol.GetProtocolVersion(c.handshakeVersion)
 		protoOptions.Mode = protocol.ProtocolModeNodeToClient
-		c.protocolMu.Lock()
+		if err := c.lockProtocolSetup(); err != nil {
+			return err
+		}
 		c.chainSync = chainsync.New(protoOptions, c.chainSyncConfig)
 		c.localTxSubmission = localtxsubmission.New(protoOptions, c.localTxSubmissionConfig)
 		if versionNtC.EnableLocalQueryProtocol {

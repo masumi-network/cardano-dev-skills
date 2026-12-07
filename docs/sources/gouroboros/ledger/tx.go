@@ -119,22 +119,31 @@ func DetermineTransactionType(data []byte) (uint, error) {
 		return 0, errors.New("unknown transaction type")
 	}
 	// Dijkstra detection is intentionally heuristic. Fields 23, 25, and
-	// 26 are currently Dijkstra-only transaction body keys. Field 14 is
-	// Dijkstra-only only when it carries credential guards, or when it appears
-	// in Dijkstra's 3-component envelope; a 4-component key-hash guard is
-	// indistinguishable from Conway required_signers without era context.
+	// 26 are currently Dijkstra-only transaction body keys. Field 14 identifies
+	// Dijkstra only when it carries credential guards. Key-hash guards are
+	// indistinguishable from Alonzo-family required_signers without era context,
+	// even in a 3-component envelope, so they follow the explicit Conway
+	// preference below.
 	var dijkstraDecoded bool
 	var dijkstraCandidate bool
 	var dijkstraTxArray []cbor.RawMessage
-	tryDijkstra := func() bool {
-		if !dijkstraDecoded {
-			var err error
-			dijkstraCandidate, dijkstraTxArray, _, err = looksLikeDijkstraTransaction(data)
-			dijkstraDecoded = true
-			if err != nil {
-				dijkstraCandidate = false
-			}
+	var dijkstraTxBody map[uint]cbor.RawMessage
+	var componentsErr error
+	// decodeComponents scans the transaction array once; the indefinite-length
+	// check and Dijkstra detection share the result.
+	decodeComponents := func() {
+		if dijkstraDecoded {
+			return
 		}
+		candidate, txArray, txBody, err := looksLikeDijkstraTransaction(data)
+		dijkstraCandidate = candidate && err == nil
+		dijkstraTxArray = txArray
+		dijkstraTxBody = txBody
+		componentsErr = err
+		dijkstraDecoded = true
+	}
+	tryDijkstra := func() bool {
+		decodeComponents()
 		if !dijkstraCandidate {
 			return false
 		}
@@ -146,12 +155,27 @@ func DetermineTransactionType(data []byte) (uint, error) {
 	}
 	// Fast path: check first byte to distinguish Byron from post-Shelley eras
 	firstByte := data[0]
+	if firstByte == 0x9f {
+		// An indefinite-length outer array is a valid encoding of the same
+		// 3- or 4-element transaction, so classify it by component count.
+		decodeComponents()
+		if componentsErr == nil {
+			// decodeTxComponents only accepts 3 or 4 components.
+			if len(dijkstraTxArray) == 3 {
+				firstByte = 0x83
+			} else {
+				firstByte = 0x84
+			}
+		}
+	}
 	switch firstByte {
 	case 0x82: // Byron signed transactions (TxAux) are 2-element arrays (body, witnesses)
 		if _, err := NewByronTransactionFromCbor(data); err == nil {
 			return TxTypeByron, nil
 		}
-	case 0x83: // Shelley, Allegra, and Mary transactions are 3-element arrays
+	case 0x83:
+		// Shelley through Conway may use three elements when IsValid is
+		// omitted.
 		if tryDijkstra() {
 			return TxTypeDijkstra, nil
 		}
@@ -163,6 +187,23 @@ func DetermineTransactionType(data []byte) (uint, error) {
 		}
 		if _, err := NewMaryTransactionFromCbor(data); err == nil {
 			return TxTypeMary, nil
+		}
+		if rawGuards, ok := dijkstraTxBody[14]; ok &&
+			classifyDijkstraGuards(rawGuards) == dijkstraGuardsKeyHashes {
+			// This encoding is byte-for-byte valid as both required_signers
+			// and Dijkstra key-hash guards. Prefer Conway deterministically.
+			if _, err := NewConwayTransactionFromCbor(data); err == nil {
+				return TxTypeConway, nil
+			}
+		}
+		if _, err := NewAlonzoTransactionFromCbor(data); err == nil {
+			return TxTypeAlonzo, nil
+		}
+		if _, err := NewBabbageTransactionFromCbor(data); err == nil {
+			return TxTypeBabbage, nil
+		}
+		if _, err := NewConwayTransactionFromCbor(data); err == nil {
+			return TxTypeConway, nil
 		}
 	case 0x84: // Alonzo+ transactions are 4-element arrays
 		if tryDijkstra() {
@@ -247,8 +288,11 @@ func decodeTxComponents(
 			len(txArray),
 		)
 	}
-	var txBody map[uint]cbor.RawMessage
-	if _, err := cbor.Decode(txArray[0], &txBody); err != nil {
+	if decoder.Position() != len(data) {
+		return nil, nil, errors.New("unexpected trailing CBOR data")
+	}
+	txBody, _, err := cbor.DecodeRawMap[uint](txArray[0])
+	if err != nil {
 		return nil, nil, err
 	}
 	return txArray, txBody, nil
@@ -267,7 +311,7 @@ func looksLikeDijkstraTransaction(
 		return false, nil, nil, err
 	}
 	if rawGuards, ok := txBody[14]; ok &&
-		looksLikeDijkstraGuards(txArray, rawGuards) {
+		classifyDijkstraGuards(rawGuards) == dijkstraGuardsCredentials {
 		return true, txArray, txBody, nil
 	}
 	// This is a heuristic, not a proof of era. Fields 23, 25, and 26 are
@@ -281,16 +325,24 @@ func looksLikeDijkstraTransaction(
 	return false, txArray, txBody, nil
 }
 
-func looksLikeDijkstraGuards(
-	txArray []cbor.RawMessage,
-	rawGuards cbor.RawMessage,
-) bool {
+type dijkstraGuardsShape uint8
+
+const (
+	dijkstraGuardsInvalid dijkstraGuardsShape = iota
+	dijkstraGuardsKeyHashes
+	dijkstraGuardsCredentials
+)
+
+func classifyDijkstraGuards(rawGuards cbor.RawMessage) dijkstraGuardsShape {
 	var guards dijkstraera.DijkstraGuards
 	if _, err := cbor.Decode(rawGuards, &guards); err != nil {
-		return false
+		return dijkstraGuardsInvalid
 	}
 	if len(guards.Credentials) > 0 {
-		return true
+		return dijkstraGuardsCredentials
 	}
-	return len(txArray) == 3 && len(guards.KeyHashes) > 0
+	if len(guards.KeyHashes) > 0 {
+		return dijkstraGuardsKeyHashes
+	}
+	return dijkstraGuardsInvalid
 }
