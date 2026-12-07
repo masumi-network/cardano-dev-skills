@@ -16,24 +16,28 @@ import ArchitectureSvg from './hydra-components.svg';
 This diagram is manually produced using the [PlantUML](https://plantuml.com) graphing tool with [C4 extensions](https://github.com/plantuml-stdlib/C4-PlantUML).
 
 ```
-$ plantuml -Tsvg architecture-c4.puml
+$ plantuml -tsvg architecture-c4.puml
 ```
 
 :::
 
 ### Event sourcing
 
-The `hydra-node` is an event sourced application. This means that the main logic is processing _inputs_ (also called commands) and produces _events_. These events are saved and loaded to persist application state across restarts. Also, most events are transformed to _outputs_ and can be observed on the API. See [Event Sourcing](./architecture/event-sourcing) for details.
+The `hydra-node` is an event sourced application. This means that the main logic is processing _inputs_ (also called commands) and produces _events_. These events are saved and loaded to persist application state across restarts. Also, most events are transformed to _outputs_ and can be observed on the API. See [Event Sourcing](./event-sourcing.md) for details.
 
 ### Network
 
-The _network_ component is responsible for communication between Hydra nodes related to the off-chain part of the Hydra protocol. See [Networking](./architecture/networking) for details.
+The _network_ component is responsible for communication between Hydra nodes related to the off-chain part of the Hydra protocol. See [Networking](./networking.md) for details.
 
 ### Chain interaction
 
 #### Chain
 
-The _chain_ component interfaces the Hydra node with the Cardano (layer 1) chain. The current implementation, called `Direct`, uses the `node-to-client` protocol to both 'follow the chain' and observe new blocks and transactions that can change the state of the head. It also submits transactions in response to client requests or as needed to advance the protocol's state. This component connects to a locally spun `cardano-node` using the _local socket_ and contains the _off-chain_ logic, based on `cardano-api`, which knows how to observe and build transactions relevant to the Hydra protocol. For more details, see [ADR-10](/adr/10).
+The chain component observes Cardano blocks and submits transactions that
+advance the head. Its backend can connect to a local `cardano-node` socket or
+use Blockfrost. Transaction construction and observation live in `hydra-tx`;
+the node coordinates chain access and its fuel wallet. See
+[chain configuration](../../configuration.md).
 
 #### Wallet
 
@@ -43,17 +47,52 @@ The Hydra node maintains an internal wallet using the Cardano signing key provid
 
 This component is at the core of the Hydra node, implementing the protocol's _state machine_. It is structured around the concepts of `Input`s and `Effect`s. `Input`s from the outside world are interpreted against the current state, potentially resulting in internal `Event`s, which are aggregated into an updated state. This can then produce `Effect`s, leading to 'side effects' on the outside world. The state available to the _head logic_ consists of the head's content (eg, current ledger, pending transactions) _and_ the data from layer 1 needed to observe and trigger on-chain transitions.
 
+Input admission, network requests, client decommit, and chain settlement expose
+a `workflow` with a named `Args` record. Callers assemble these inputs and use
+`Workflow.run` to obtain the rule's `Program`. Argument fields remain lazy, and
+each workflow retains its own topology. Diagram edge labels describe operations
+without affecting execution. Network dispatch selects the deposit
+view explicitly: `ReqSn` keeps all pending deposits for the head; the other
+network workflows exclude the deposit claimed by the retained finalized commit.
+`ReqDec` distinguishes the incoming transaction from any pending decommit;
+its failure events identify the incoming transaction.
+Decrement finalization events preserve the observed L1 output references; snapshot
+verification and the local ledger continue to use the signed snapshot contents.
+
+Rules import `Program` primitives explicitly and call them without qualification.
+`traceB` (trace Boolean) labels a condition for diagnostic traces and returns its
+value unchanged; the caller determines whether to continue, wait, or reject.
+State destructuring uses `RecordWildCards`, with aliases where request and state
+fields overlap. Complex `case` subjects use named, lazy intermediate results.
+
+`ReqSn` constructs the snapshot from the applied UTxO, resolved commit/decommit
+sets, and ordered transactions. The snapshot number and deposit ID come from
+the request; the version is checked against the current coordinated state.
+
+When `AckSn` confirms a snapshot, increment and decrement effects use the open
+head's identity and parameters together with the verified snapshot and signatures.
+Any chained snapshot request uses the coordinated state after confirmation.
+
+The [Head logic machines](./head-logic-machines.md) page renders the Crem topologies and compositions directly from the source during each documentation build.
+
 ### Hydra smart contracts
 
-This component represents all the Hydra smart contracts needed for the Hydra Head protocol operation. Currently, the contracts are written using `Plutus-Tx`. The scripts are optimized using a custom `ScriptContext` and specific error codes.
+This component represents all the Hydra smart contracts needed for the Hydra Head protocol operation. The head, minting, and CRS contracts use PlutusTx; the deposit validator uses Aiken. The implementation uses a KZG accumulator for UTxO commitments and fanout proofs, with native support in `rust-accumulator`.
+
+Head transaction construction uses `Cardano.Api.Experimental.Tx`. These transactions are incomplete until the wallet adds fees, collateral, execution budgets and the script integrity hash using the current protocol parameters. The partial builder discards the provisional integrity hash required by the Experimental constructor. Supplemental output datums are retained in the witness set separately from ledger outputs. Signing and script evaluation use the Experimental API while the public transaction encoding remains the Cardano ledger encoding.
+
+The native PlutusTx build targets UPLC 1.1.0 with sums-of-products encoding. The compiler is pinned to 1.72, which fixes unsupported builtin-data casing emitted by 1.71 at this target; the Plutus libraries remain at 1.71 for cardano-api compatibility. Compiler upgrades require execution tests against Conway, since the UPLC version alone does not guarantee ledger support for every emitted operation.
 
 ### Partial fanout
 
-A head with many outputs can be fanned out across several transactions, each distributing a chosen subset, using a KZG accumulator commitment and membership proofs. See [Partial fanout](./architecture/partial-fanout) for details.
+A head with many outputs can be fanned out across several transactions, each distributing a chosen subset, using a KZG accumulator commitment and membership proofs. See [Partial fanout](./partial-fanout.md) for details.
 
 ### API
 
-The `hydra-node` component exposes an [asynchronous API](/api-reference) through a WebSocket server. This API is available to the _Hydra client_ for sending commands and observing changes in the state of the Hydra head. Upon startup, the API server loads all historical messages from the persistence layer and serves them to clients interested in observing them.
+The node exposes HTTP endpoints and a WebSocket event stream. Clients can
+use JSON or negotiate CBOR. WebSocket history is opt-in; `Greetings` marks the
+end of replay when requested. HTTP submission endpoints wait for a result or
+return a pending response. See [API behavior](../../api-behavior.md).
 
 ### Persistence
 
