@@ -22,16 +22,36 @@ import (
 	"github.com/blinklabs-io/dingo/internal/koiosparity"
 )
 
-// defaultKoiosParityCacheSubdir mirrors cmd/koios-parity's own
-// defaultCacheSubdir default so the in-process observer and the standalone
-// CLI agree on where an unconfigured cache.db lives under a data directory.
+// defaultKoiosParityCacheSubdir is where an unconfigured cache.db lives under
+// the data directory.
 const defaultKoiosParityCacheSubdir = ".koios/cache.db"
 
+// koiosParitySource builds the observer's source over the node's own stores
+// (no export, no second Dingo sync, no new permanent table — see
+// koiosparity.DatabaseSource's doc comment). Current ledger state is read
+// through the ledger's LedgerDB. On an API node the reward state and the
+// transaction history are read from the IndexerDB, which holds them for every
+// epoch; the LedgerDB keeps the reward state only for its own window. A node
+// without an IndexerDB checks the epochs that window still holds.
+func (n *Node) koiosParitySource() (*koiosparity.DatabaseSource, error) {
+	var source *koiosparity.DatabaseSource
+	var err error
+	if n.ledgerState != nil {
+		source, err = koiosparity.NewDatabaseSourceWithLedgerDB(
+			n.db, n.ledgerState.LedgerDB(),
+		)
+	} else {
+		source, err = koiosparity.NewDatabaseSource(n.db)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return source.WithIndexerDB(n.indexerDB), nil
+}
+
 // startKoiosParityObserver wires the optional in-process Koios reward-parity
-// observer (dingo #3098) into the running node: it builds the narrow
-// reward-parity source adapter directly from n.db (no export, no second
-// Dingo sync, no new permanent table — see koiosparity.DatabaseSource's doc
-// comment), constructs the observer, subscribes it to
+// observer into the running node: it builds the narrow reward-parity source
+// adapter (koiosParitySource), constructs the observer, subscribes it to
 // event.EpochTransitionEventType on n.eventBus, and starts its background
 // processing loop.
 //
@@ -45,9 +65,11 @@ const defaultKoiosParityCacheSubdir = ".koios/cache.db"
 // the event has already committed.
 //
 // A strict-mode failure (the default — see KoiosParityConfig) calls
-// n.cancelForFatal via FatalFunc: a Koios/tool error or exact parity mismatch
-// stops the node and is returned by Run so the process exits non-zero rather
-// than being logged as ordinary operation or mistaken for a clean signal.
+// n.cancelForFatal via FatalFunc: a Koios/tool error or non-pass parity
+// result stops the node and is returned by Run so the process exits non-zero
+// rather than being logged as ordinary operation or mistaken for a clean
+// signal. An epoch whose only significant mismatches are reference_lag never
+// reaches FatalFunc — see koiosparity.Observer.fail.
 func (n *Node) startKoiosParityObserver() error {
 	cfg := n.config.koiosParity
 
@@ -64,11 +86,11 @@ func (n *Node) startKoiosParityObserver() error {
 	if network == "" {
 		network = n.config.network
 	}
-	if network != "preview" && network != "preprod" {
+	if err := koiosparity.ValidateNetwork(network); err != nil {
 		return fmt.Errorf(
-			"koios parity observer requires network preview or preprod, got %q "+
+			"koios parity observer: %w "+
 				"(set koiosParity.network explicitly if it differs from the node's own network)",
-			network,
+			err,
 		)
 	}
 
@@ -80,24 +102,27 @@ func (n *Node) startKoiosParityObserver() error {
 		)
 	}
 
-	source, err := koiosparity.NewDatabaseSource(n.db)
+	source, err := n.koiosParitySource()
 	if err != nil {
 		return fmt.Errorf("create koios parity reward source: %w", err)
 	}
 
 	observer, err := koiosparity.NewObserver(koiosparity.ObserverConfig{
-		Network:              network,
-		CachePath:            cachePath,
-		APIKey:               cfg.APIKey,
-		BaseURL:              cfg.BaseURL,
-		AllowInsecureHTTP:    cfg.AllowInsecureHTTP,
-		Source:               source,
-		Strict:               cfg.Strict,
-		AccountsEnabled:      accountsEnabled,
-		GraceHours:           cfg.GraceHours,
-		AccountChunkSize:     cfg.AccountChunkSize,
-		AccountChunkMaxBytes: cfg.AccountChunkMaxBytes,
-		Logger:               n.config.logger,
+		Network:               network,
+		CachePath:             cachePath,
+		APIKey:                cfg.APIKey,
+		BaseURL:               cfg.BaseURL,
+		AllowInsecureHTTP:     cfg.AllowInsecureHTTP,
+		AllowPrivateAddresses: cfg.AllowPrivateAddresses,
+		Source:                source,
+		Strict:                cfg.Strict,
+		UnavailableRetryLimit: cfg.UnavailableRetryLimit,
+		AccountsEnabled:       accountsEnabled,
+		GraceHours:            cfg.GraceHours,
+		AccountChunkSize:      cfg.AccountChunkSize,
+		AccountChunkMaxBytes:  cfg.AccountChunkMaxBytes,
+		PromRegistry:          n.config.promRegistry,
+		Logger:                n.config.logger,
 		FatalFunc: func(err error) {
 			n.config.logger.Error(
 				"fatal koios parity validation failure, initiating shutdown",
@@ -128,7 +153,7 @@ func (n *Node) startKoiosParityObserver() error {
 		return fmt.Errorf("start koios parity observer: %w", err)
 	}
 	n.koiosParityObserver = observer
-	n.koiosParitySubId = n.eventBus.SubscribeFunc(
+	n.koiosParitySubId = n.subscribeRequiredEvent(
 		event.EpochTransitionEventType,
 		observer.HandleEpochTransitionEvent,
 	)
