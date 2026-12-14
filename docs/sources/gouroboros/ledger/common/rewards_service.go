@@ -15,7 +15,9 @@
 package common
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 )
 
@@ -51,6 +53,7 @@ func (rs *RewardService) CalculateEpochRewards(
 	// Get protocol parameters (this would need to be implemented in the ledger state)
 	// For now, use default parameters
 	params := RewardParameters{
+		DesiredPools:      500,              // nOpt
 		MonetaryExpansion: 3000,             // 0.3%
 		TreasuryGrowth:    2000,             // 20%
 		PoolInfluence:     big.NewRat(1, 1), // a0 = 1
@@ -85,26 +88,27 @@ func (rs *RewardService) CalculateEpochRewards(
 // ValidateRewardDistribution validates that a reward distribution transaction is correct
 func (rs *RewardService) ValidateRewardDistribution(
 	expectedRewards *RewardCalculationResult,
-	actualRewards map[AddrKeyHash]uint64,
+	actualRewards map[RewardCredential]uint64,
 ) error {
-	// This would validate that the actual reward payments match the calculated rewards
-	// Implementation would depend on how rewards are distributed (MIR certificates, etc.)
-
-	totalExpected := uint64(0)
+	expectedAllocations := make(map[RewardCredential]uint64)
+	addAllocation := func(recipient RewardCredential, reward uint64) {
+		if reward > 0 {
+			expectedAllocations[recipient] += reward
+		}
+	}
 	for _, poolRewards := range expectedRewards.PoolRewards {
-		totalExpected += poolRewards.TotalRewards
+		addAllocation(
+			poolRewards.OperatorRewardAccount,
+			poolRewards.OperatorRewards,
+		)
+		for recipient, reward := range poolRewards.DelegatorRewards {
+			addAllocation(recipient, reward)
+		}
 	}
 
-	totalActual := uint64(0)
-	for _, reward := range actualRewards {
-		totalActual += reward
-	}
-
-	if totalExpected != totalActual {
-		return fmt.Errorf(
-			"reward distribution mismatch: expected %d, got %d",
-			totalExpected,
-			totalActual,
+	if !maps.Equal(expectedAllocations, actualRewards) {
+		return errors.New(
+			"reward distribution does not match calculated allocations",
 		)
 	}
 

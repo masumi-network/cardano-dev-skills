@@ -22,13 +22,73 @@ import (
 
 const LeiosBlsSignatureSize = 48
 
+// MaxLeiosCommitteeSize is the largest Leios committee a signer bitfield can
+// address. cardano-ledger derives its decode-time ceiling from the same value
+// (Cardano.Ledger.Binary.Decoding.DecCBOR.maxLeiosCertSignersBytes), which the
+// generated Dijkstra CDDL emits as `signers : bytes .size (0 .. 8192)` with the
+// comment "bitfield with up to 65536 entries".
+const MaxLeiosCommitteeSize = 65536
+
+// MaxLeiosSignerBitfieldSize is the largest signer bitfield, in bytes, that any
+// legal Leios committee can occupy. It bounds the field at decode; the exact
+// length still depends on the committee and is checked by
+// ValidateLeiosSignerBitfield once that size is known.
+const MaxLeiosSignerBitfieldSize = MaxLeiosCommitteeSize / 8
+
+// LeiosSignerBitfieldTooLargeError reports a Leios signer bitfield that is
+// larger than any addressable committee, and so cannot be interpreted.
+type LeiosSignerBitfieldTooLargeError struct {
+	Size int
+	Max  int
+}
+
+func (e *LeiosSignerBitfieldTooLargeError) Error() string {
+	return fmt.Sprintf(
+		"leios signer bitfield of %d bytes exceeds the maximum of %d",
+		e.Size,
+		e.Max,
+	)
+}
+
+// ValidateLeiosSignerBitfieldSize enforces the CDDL bound on a signer bitfield
+// without reference to a committee size.
+func ValidateLeiosSignerBitfieldSize(signers []byte) error {
+	if len(signers) > MaxLeiosSignerBitfieldSize {
+		return &LeiosSignerBitfieldTooLargeError{
+			Size: len(signers),
+			Max:  MaxLeiosSignerBitfieldSize,
+		}
+	}
+	return nil
+}
+
+// LeiosVoteId names a vote by its election slot and voter. A seat votes once
+// per election slot, whichever announcement it votes for, so the pair names
+// at most one vote the reference keeps.
 type LeiosVoteId struct {
 	cbor.StructAsArray
 	SlotNo  uint64
 	VoterId uint64
 }
 
+// LeiosVote is a CIP-0164 vote, [announcing_rb_hash, voter_id,
+// vote_signature]: the voter's seat index in the epoch's committee and its
+// BLS signature over the announcing ranking block's hash. The election slot
+// is the announcing block's, which the consumer resolves. VoterId is 16 bits,
+// as the reference decodes it (ouroboros-consensus Leios.Types
+// decodeLeiosVote), since a committee has at most 65536 seats.
 type LeiosVote struct {
+	cbor.StructAsArray
+	cbor.DecodeStoreCbor
+	AnnouncingRbHash Blake2b256
+	VoterId          uint16
+	VoteSignature    []byte
+}
+
+// LeiosLegacyVote is the vote shape of earlier CIP-0164 drafts,
+// [slot, eb_hash, voter_id, signature], still accepted in LeiosNotify vote
+// offers from peers that send it.
+type LeiosLegacyVote struct {
 	cbor.StructAsArray
 	cbor.DecodeStoreCbor
 	SlotNo            uint64
@@ -37,9 +97,44 @@ type LeiosVote struct {
 	VoteSignature     []byte
 }
 
-// LeiosPrototypeVote is the current prototype vote wire shape. Its signed
-// message is AnnouncingRbHash. Slot and endorser-block identity are resolved
-// from the announcing ranking block by the consumer.
+func (v LeiosLegacyVote) MarshalCBOR() ([]byte, error) {
+	if raw := v.Cbor(); len(raw) > 0 {
+		return raw, nil
+	}
+	return cbor.Encode([]any{
+		v.SlotNo,
+		v.EndorserBlockHash,
+		v.VoterId,
+		v.VoteSignature,
+	})
+}
+
+func (v *LeiosLegacyVote) UnmarshalCBOR(cborData []byte) error {
+	type tLeiosLegacyVote LeiosLegacyVote
+	var tmp tLeiosLegacyVote
+	if _, err := cbor.Decode(cborData, &tmp); err != nil {
+		return err
+	}
+	if err := LeiosLegacyVote(tmp).Validate(); err != nil {
+		return err
+	}
+	*v = LeiosLegacyVote(tmp)
+	v.SetCbor(cborData)
+	return nil
+}
+
+func (v LeiosLegacyVote) Validate() error {
+	return ValidateLeiosSignature(
+		"LeiosLegacyVote: VoteSignature",
+		v.VoteSignature,
+	)
+}
+
+// LeiosPrototypeVote is the current prototype vote wire shape. Its signature
+// covers AnnouncingRbHash: the reference node signs the hash's raw 32 bytes,
+// while the rc-2026w41 prototype signs the hash's CBOR encoding (see
+// DijkstraLeiosCertificateMessage). Slot and endorser-block identity are
+// resolved from the announcing ranking block by the consumer.
 type LeiosPrototypeVote struct {
 	cbor.StructAsArray
 	AnnouncingRbHash Blake2b256
@@ -72,8 +167,7 @@ func (v LeiosVote) MarshalCBOR() ([]byte, error) {
 		return raw, nil
 	}
 	return cbor.Encode([]any{
-		v.SlotNo,
-		v.EndorserBlockHash,
+		v.AnnouncingRbHash,
 		v.VoterId,
 		v.VoteSignature,
 	})
@@ -137,6 +231,9 @@ func (c *LeiosEbCertificate) UnmarshalCBOR(
 			len(tmp.AggregatedSignature),
 		)
 	}
+	if err := ValidateLeiosSignerBitfieldSize(tmp.Signers); err != nil {
+		return err
+	}
 	*c = LeiosEbCertificate(tmp)
 	c.SetCbor(cborData)
 	return nil
@@ -193,6 +290,11 @@ func LeiosSignerBitfieldSize(committeeSize uint64) uint64 {
 	return (committeeSize + 7) / 8
 }
 
+// ValidateLeiosSignerBitfield checks that signers is exactly
+// LeiosSignerBitfieldSize(committeeSize) bytes. Bits at or beyond the committee
+// size are padding and are deliberately not inspected: the reference collects
+// the signer set with only the bit indices below the committee size
+// (Cardano.Crypto.Leios), so a certificate that sets them still verifies.
 func ValidateLeiosSignerBitfield(signers []byte, committeeSize uint64) error {
 	expectedLen := LeiosSignerBitfieldSize(committeeSize)
 	if uint64(len(signers)) != expectedLen {
@@ -201,17 +303,6 @@ func ValidateLeiosSignerBitfield(signers []byte, committeeSize uint64) error {
 			expectedLen,
 			committeeSize,
 			len(signers),
-		)
-	}
-	if committeeSize == 0 || committeeSize%8 == 0 {
-		return nil
-	}
-	unusedBits := uint(8 - committeeSize%8)
-	unusedMask := byte((1 << unusedBits) - 1)
-	if signers[len(signers)-1]&unusedMask != 0 {
-		return fmt.Errorf(
-			"leios signer bitfield has non-zero unused bits for committee size %d",
-			committeeSize,
 		)
 	}
 	return nil
