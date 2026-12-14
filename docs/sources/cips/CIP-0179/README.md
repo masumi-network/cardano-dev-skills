@@ -9,6 +9,7 @@ Authors:
   - Matthieu Pizenberg <matthieu.pizenberg@gmail.com>
 Implementors:
   - Civitas Explorer <https://www.civitasexplorer.com/surveys>
+  - DRepTalk <https://dreptalk.com/c/surveys/>
 Discussions:
   - Original PR: https://github.com/cardano-foundation/CIPs/pull/1107
 Created: 2025-10-28
@@ -589,6 +590,13 @@ and the `cip179` term **inside the `body` context**:
 ```
 
 Every `cip179` sub-field MUST be mapped; the CIP-108 context sets no `@vocab`, so an unmapped field is dropped from the witnessed body (though still present in raw JSON) — an inconsistency to avoid.
+
+For convenience, [`cip-0179.common.jsonld`](./cip-0179.common.jsonld)
+is the full CIP-108 context with the `cip179` terms already added.
+Use it on its own as the linking anchor's `@context`.
+Do not list it together with the CIP-108 context in a `@context` array.
+Both files define `body`, and JSON-LD keeps only the last definition of a term.
+Any fields defined only in the other file would then be silently dropped.
 
 #### Conway voter tag to CIP-179 role mapping
 

@@ -20,6 +20,7 @@ Discussions:
   - Original PR: https://github.com/cardano-foundation/CIPs/pull/1078
   - Update post Buidler Fest: https://github.com/cardano-foundation/CIPs/pull/1167
   - Update committee selection: https://github.com/cardano-foundation/CIPs/pull/1196
+  - Update voting + parameter list: https://github.com/cardano-foundation/CIPs/pull/1250
 Solution To:
   - CPS-0018: https://github.com/cardano-foundation/CIPs/tree/master/CPS-0018
 Created: 2025-03-07
@@ -112,9 +113,7 @@ technical resources, visit the Leios Innovation R&D site at
 - [Figure 3: Leios chain structure showing Ranking Blocks, Endorser Blocks, and Certificates](#figure-3)
 - [Figure 4: Detailed timing mechanism showing timing constraints for EB certification](#figure-4)
 - [Figure 5: Up- and downstream interactions of a node](#figure-5)
-- [Figure 6: LeiosAnnounce mini-protocol state machine](#figure-6a)
-- [Figure 6: LeiosVotes mini-protocol state machine](#figure-6b)
-- [Figure 6: LeiosBlockNotify mini-protocol state machine](#figure-6c)
+- [Figure 6: LeiosNotify mini-protocol state machine](#figure-6)
 - [Figure 7: LeiosFetch mini-protocol state machine](#figure-7)
 - [Figure 8: SPO profitability forecast under Leios](#figure-8)
 - [Figure 9: Time for transaction to reach the ledger](#figure-9)
@@ -141,6 +140,7 @@ technical resources, visit the Leios Innovation R&D site at
 - [Table 5: Performance Metrics](#table-5)
 - [Table 6: Leios efficiency at different throughputs](#table-6)
 - [Table 7: Feasible Protocol Parameters](#table-7)
+- [Table 7a: Seats needed to reach each stake percentile](#table-7a)
 - [Table 8: Operating Costs by Transaction Throughput](#table-8)
 - [Table 9: Required TPS for Infrastructure Cost Coverage](#table-9)
 - [Table 10: Required TPS for Current Reward Maintenance](#table-10)
@@ -285,6 +285,10 @@ EB inclusion is therefore opportunistic rather than guaranteed, depending on the
 random timing of block production relative to the certification process. The
 precise timing mechanism is detailed in the following section.
 
+Additionally, the reader should note the following implication: any RB that
+does not include a certificate may itself include transactions directly, so
+not all transactions go through EBs, even under congestion.
+
 ### Protocol Flow
 
 The protocol operates through five sequential steps that involve three critical
@@ -346,7 +350,7 @@ Minimal validation includes basic structural and cryptographic integrity checks
 #### Step 3: Committee Validation
 
 After the [equivocation detection period](#equivocation-detection) of
-$3 L_\text{hdr}$ slots, a voting committee of stake pools validates the EB and
+$3 L_\text{hdr}$, a voting committee of stake pools validates the EB and
 votes within a [voting period](#voting-period) $L_\text{vote}$. Committee
 members are [determined by stake-based truncation](#committee-structure) at the
 epoch boundary. A committee member votes for an EB only if:
@@ -361,8 +365,9 @@ epoch boundary. A committee member votes for an EB only if:
    in the [formal specification][leios-formal-spec-empty-eb].
 
 where $L_\text{hdr}$ and $L_\text{vote}$ are
-<a href="#protocol-parameters">protocol parameters</a> represented by a number
-of slots.
+<a href="#protocol-parameters">protocol parameters</a> expressed as wall-clock
+durations. Voting is a node-local timer rather than a chain rule, so these two
+are used as durations directly, with no conversion to slots.
 
 #### Step 4: Certification
 
@@ -399,15 +404,26 @@ has elapsed. See also Figure 4. Concretely, the inclusion rules are:
    [Certificate Validation](#certificate-validation).
 
 3. A certificate may only be included if `RB'` is at least
-   $3 \times
-   L_\text{hdr} + L_\text{vote} + L_\text{diff}$ slots after `RB`.
 
-4. Regardless of whether `RB'` includes a certificate, it may optionally
+   $$\left\lceil \frac{3 \times L_\text{hdr} + L_\text{vote} + L_\text{diff}}{\texttt{slotLength}} \right\rceil$$
+
+   slots after `RB`.
+
+4. A certificate may only be included if `RB'` is in the same epoch as `RB`.
+   An EB announced by the last RB of an epoch is therefore never certified.
+
+5. Regardless of whether `RB'` includes a certificate, it may optionally
    announce its own EB for future certification.
 
 where $L_\text{hdr}$, $L_\text{vote}$ and $L_\text{diff}$ are
-<a href="#protocol-parameters">protocol parameters</a> represented by a number
-of slots.
+<a href="#protocol-parameters">protocol parameters</a> expressed as wall-clock
+durations. Because the decision compares the slots of two blocks, that total is
+converted to a whole number of slots using the genesis `slotLength`, **rounded
+up**: rounding down would admit a certificate before the durations the
+[security argument](#protocol-security) relies on have actually elapsed. The
+rounding is the only place slot granularity enters the timing rules, and at
+mainnet's `slotLength` the division is exact for the values in
+[Table 7](#table-7).
 
 The certificate inclusion delay ensures certified EBs have sufficient time to
 diffuse throughout the network and do not impact
@@ -421,6 +437,16 @@ timing constraints to ensure [protocol security](#protocol-security).
 
 If the next RB is produced before this minimum delay has elapsed, the EB
 certificate cannot be included and the EB is discarded.
+
+The epoch restriction discards an EB to buy simplicity. An epoch boundary
+already concentrates a great deal of work — snapshots, rewards, ratification,
+enactment, committee selection — and an announcement that outlived it would be
+one more thing to carry across. An *era* boundary is worse: certifying across
+one would require the announcement, the certificate and the EB to stay
+syntactically compatible across exactly the format change a new era exists to
+make. Every era transition falls on an epoch boundary, so this one rule covers
+both, and at most one EB per boundary — roughly one in 21,600 on mainnet —
+pays for it.
 
 ### Protocol Parameters
 
@@ -483,18 +509,18 @@ availability:
 <div align="center">
 <a name="table-3" id="table-3"></a>
 
-| Parameter                                                      |      Symbol      |    Units     | Description                                                                               | Rationale                                                                                                                                                                                      |
-|----------------------------------------------------------------|:----------------:|:------------:|-------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| <a id="l-hdr" href="#l-hdr"></a>Header diffusion period length |  $L_\text{hdr}$  |     slot     | Duration for RB headers to propagate network-wide                                         | Per [equivocation detection](#equivocation-detection): must accommodate header propagation for equivocation detection.                                                                         |
-| <a id="l-vote" href="#l-vote"></a>Voting period length         | $L_\text{vote}$  |     slot     | Duration during which committee members can vote on endorser blocks                       | Per [voting period](#voting-period): must accommodate EB propagation and validation time. Set to minimum value that ensures honest parties can participate in voting                           |
-| <a id="l-diff" href="#l-diff"></a>Diffusion period length      | $L_\text{diff}$  |     slot     | Additional period after voting to ensure network-wide EB availability                     | Per [diffusion period](#diffusion-period): derived from the fundamental safety constraint. Leverages the network assumption that data known to >25% of nodes propagates fully within this time |
-| Ranking block max size                                         |  $S_\text{RB}$   |    bytes     | Maximum size of a ranking block                                                           | Limits RB size to ensure timely diffusion                                                                                                                                                      |
-| Endorser-block referenceable transaction size                  | $S_\text{EB-tx}$ |    bytes     | Maximum total size of transactions that can be referenced by an endorser block            | Limits total transaction payload to ensure timely diffusion within stage length                                                                                                                |
-| Endorser block max size                                        |  $S_\text{EB}$   |    bytes     | Maximum size of an endorser block itself                                                  | Limits EB size to ensure timely diffusion; prevents issues with many small transactions                                                                                                        |
-| Committee stake coverage                                       |    $\sigma_c$    |   fraction   | Cumulative active stake covered by the truncated committee                                | Sets how much active stake the committee represents; realized committee size varies with the stake distribution.                                                                               |
-| Quorum stake threshold                                         |      $\tau$      |   fraction   | Minimum fraction of total active stake that must be represented by votes in a certificate | Ensures certified EBs are attested by sufficient honest stake. Must satisfy $\tau < \sigma_c$.                                                                                                 |
-| Maximum Plutus steps per endorser block                        |        -         |  step units  | Maximum computational steps allowed for Plutus scripts in a single endorser block         | Limits computational resources per EB to ensure timely validation                                                                                                                              |
-| Maximum Plutus memory per endorser block                       |        -         | memory units | Maximum memory allowed for Plutus scripts in a single endorser block                      | Limits memory resources per EB to ensure timely validation                                                                                                                                     |
+| Parameter                                                  | Ledger Name                        | Symbol            | Units        | Description                                                                                    | Rationale                                                                                                                                                                                                                          |
+| :--------------------------------------------------------- | :--------------------------------- | :---------------: | :----------: | :--------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Committee size                                             | `leiosCommitteeSize`               | $N_c$             | seats        | Number of top-stake pools seated on the epoch's voting committee                               | Directly bounds votes per EB and certificate size. Governed from the stake distribution so that covered stake $\sigma(N_c)$ exceeds $\tau$ with headroom; see [feasible values](#table-7).                                         |
+| Quorum stake threshold                                     | `leiosQuorumStakeThreshold`        | $\tau$            | fraction     | Minimum fraction of total active stake that must be represented by votes in a certificate      | Safety-critical. Must satisfy $0.5 < \tau < \sigma(N_c)$, and leave a sizable $\tau - \sigma_a$ of honest stake for the $\Delta_\text{EB}^{\text{W}}$ assumption; see [choosing the quorum threshold](#choosing-quorum-threshold). |
+| <a id="l-hdr" href="#l-hdr"></a>Announcement period length | `leiosAnnouncementPeriodLength`    | $L_\text{hdr}$    | milliseconds | Duration for an EB announcement to propagate network-wide                                      | Per [equivocation detection](#equivocation-detection): must accommodate header propagation for equivocation detection.                                                                                                             |
+| <a id="l-vote" href="#l-vote"></a>Voting period length     | `leiosVotePeriodLength`            | $L_\text{vote}$   | milliseconds | Duration during which committee members can vote on endorser blocks                            | Per [voting period](#voting-period): must accommodate EB propagation and validation time. Set to minimum value that ensures honest parties can participate in voting                                                               |
+| <a id="l-diff" href="#l-diff"></a>Diffusion period length  | `leiosDiffusionPeriodLength`       | $L_\text{diff}$   | milliseconds | Additional period after voting to ensure network-wide EB availability                          | Per [diffusion period](#diffusion-period): derived from the fundamental safety constraint. Leverages the network assumption that data known to >25% of nodes propagates fully within this time                                     |
+| Maximum endorser block size                                | `maxEndorserBlockReferencesSize`   | $S_\text{EB}$     | bytes        | Maximum size of an endorser block itself                                                       | Limits EB size to ensure timely diffusion; prevents issues with many small transactions                                                                                                                                            |
+| Maximum total transaction size per endorser block          | `maxEndorserBlockTxsSize`          | $S_\text{EB-tx}$  | bytes        | Maximum total size of transactions that can be endorsed by an endorser block                   | Limits total transaction payload to ensure timely diffusion within stage length                                                                                                                                                    |
+| Maximum reference script size per endorser block           | `maxRefScriptSizePerEndorserBlock` | $S_\text{EB-ref}$ | bytes        | Maximum total size of reference scripts used by the transactions endorsed by an endorser block | The EB analogue of the Praos per-block `maxRefScriptSizePerBlock`: bounds the script bytes that must be loaded from the UTxO and evaluated per EB, which the EB's own size does not account for.                                   |
+| Maximum Plutus steps per endorser block                    | `maxEndorserBlockExUnits`          | -                 | step units   | Maximum computational steps allowed for Plutus scripts in a single endorser block              | Limits computational resources per EB to ensure timely validation. Merged into one "execution unit" parameter, analogous to Praos execution limits.                                                                                |
+| Maximum Plutus memory per endorser block                   | `maxEndorserBlockExUnits`          | -                 | memory units | Maximum memory allowed for Plutus scripts in a single endorser block                           | Limits memory resources per EB to ensure timely validation. Merged into one "execution unit" parameter, analogous to Praos execution limits.                                                                                       |
 
 <em>Table 3: Protocol Parameters</em>
 
@@ -523,6 +549,16 @@ There are three key parameters related to time, which are important for
 [protocol security](#protocol-security). All relevant quantities are depicted in
 [Figure 4](#figure-4).
 
+These three are **wall-clock durations in milliseconds**, not slot counts,
+specified the way the genesis `slotLength` is (see [CIP-0009][cip-9]) and
+encoded as a `uint .size 4` of milliseconds. Each is derived from a network
+propagation time from [Table 1](#table-1), which is a wall-clock quantity, so
+expressing them in slots would couple Leios timing to `slotLength` and silently
+retune the protocol whenever that changed. Durations are quoted in seconds
+throughout the text below where that reads better; at mainnet's `slotLength` of
+one second the slot and wall-clock readings coincide, which is why the values in
+[Table 7](#table-7) are unchanged from earlier slot-denominated drafts.
+
 <a id="equivocation-detection"></a>
 
 **Equivocation Detection ($3 L_\text{hdr}$)**
@@ -538,7 +574,8 @@ network detects any attempts by adversaries to create multiple conflicting
 blocks for the same slot. The equivocation detection mechanism ensures that
 honest nodes can reliably identify and reject equivocating behavior before
 participating in voting. The equivocation detection period is $3 L_\text{hdr}$,
-derived from the header diffusion parameter $L_\text{hdr}$.
+derived from the announcement period $L_\text{hdr}$ — the time a single
+announcement, i.e. an RB header, needs to travel the network.
 
 **Equivocation Attack Model**: An adversary controlling a block production slot
 may attempt to create multiple conflicting EBs and distribute different versions
@@ -563,7 +600,7 @@ reliable detection before voting begins. This constraint is derived from the
 network model where headers must propagate within $L_\text{hdr}$ to maintain
 Praos security assumptions.
 
-**Security Guarantee**: By waiting $3 L_\text{hdr}$ slots before voting begins,
+**Security Guarantee**: By waiting $3 L_\text{hdr}$ before voting begins,
 the protocol ensures that if any equivocation occurred soon enough to matter,
 all honest nodes will have detected it and will refuse to vote for any EB from
 an RB slot where equivocation was detected. This prevents adversaries from
@@ -607,9 +644,14 @@ time to:
 **Diffusion Period ($L_\text{diff}$)**
 
 The diffusion period ensures network-wide EB availability through a combination
-of factors: the high quorum stake threshold ensures certified EBs are initially known
-to holders of >25% of honest stake, and the network assumption that data with
-such widespread initial knowledge propagates fully within this period. The diffusion
+of factors: the high quorum stake threshold ensures certified EBs are initially
+known to holders of at least $\tau - \sigma_a$ of honest stake. That is, >25% at
+$\tau = 0.75$ against the $\sigma_a = 0.5$ adversarial stake of the threat
+model, since an honest pool votes only after fully validating the EB. This
+enables the network assumption about data that was provably present with such
+widespread initial knowledge propagates fully to the remaining stake within this
+period. Keeping that remainder sizable is therefore a constraint on $\tau$ (see
+[choosing the quorum threshold](#choosing-quorum-threshold)). The diffusion
 period must satisfy:
 
 $$L_\text{diff} \geq \Delta_\text{EB}^{\text{W}} + \Delta_\text{reapply} - \Delta_\text{RB} - 3 \times L_\text{hdr} - L_\text{vote}$$
@@ -619,13 +661,16 @@ includes their certificate needs processing.
 
 #### Size parameters
 
-Two separate parameters control EB sizes:
+Three separate parameters control EB sizes:
 
 - $S_\text{EB}$ limits the size of the EB data structure itself, preventing
   issues when many small transactions create large numbers of transaction
   references (32 bytes each)
 - $S_\text{EB-tx}$ limits the total size of transactions that can be referenced,
   controlling the actual transaction payload
+- $S_\text{EB-ref}$ limits the total size of reference scripts those transactions
+  use, controlling script bytes that are loaded from the UTxO rather than carried
+  by the EB
 
 Note that $S_\text{EB-tx}$ does not change the maximum size of individual
 transactions. The existing `maxTxSize` parameter remains unchanged and continues
@@ -633,6 +678,13 @@ to limit individual transaction sizes. The purpose of $S_\text{EB-tx}$ is to
 limit the total computational work required for validation and ledger state
 updates when processing an EB, since the EB size itself does not account for the
 full size of all referenced transaction data that must be validated.
+
+$S_\text{EB-ref}$ stands in the same relation to `maxRefScriptSizePerBlock` as
+$S_\text{EB-tx}$ does to `maxBlockBodySize`: reference scripts live in the UTxO
+and so are counted by neither $S_\text{EB}$ nor $S_\text{EB-tx}$, yet they must be
+loaded and evaluated to validate an EB. The per-transaction
+`maxRefScriptSizePerTx` likewise remains unchanged, and the Praos per-block limit
+continues to apply to RBs.
 
 For example, an EB referencing 10,000 transactions of 100 bytes each would have
 $S_\text{EB-tx} = 1$ MB but the EB itself would be at least 320 KB for the
@@ -667,18 +719,23 @@ already computed the ledger state that this RB extends.
 
 The argument proceeds as follows: (i) The certified EB that the RB references
 will be received within $\Delta_\text{RB} - \Delta_\text{applyTxs}$ from the
-initial diffusion time of the RB. This follows directly from
-[Constraint 2](#certified-eb-transmission-constraint) and the fact that the RB
-was generated at least $3 \times L_\text{hdr} + L_\text{vote} + L_\text{diff}$
-slots after the EB was generated. (ii) The RB will be processed within
-$\Delta_\text{RB}$ slots, due to the fact that it is received within
-$\Delta_\text{RB} - \Delta_\text{applyTxs}$ from its initial diffusion time, and
-processing in the worst-case takes
-$\Delta_\text{reapply} (< \Delta_\text{applyTxs})$ slots according to
-[Constraint 1](#eb-reapplication-constraint).
+initial diffusion time of the RB. This follows directly from [Constraint
+2](#certified-eb-transmission-constraint) and the fact that the RB was generated
+at least $3 \times L_\text{hdr} + L_\text{vote} + L_\text{diff}$ after the
+EB was generated. (ii) The RB will be processed within $\Delta_\text{RB}$ slots,
+due to the fact that it is received within $\Delta_\text{RB} -
+\Delta_\text{applyTxs}$ from its initial diffusion time, and processing in the
+worst-case takes $\Delta_\text{reapply} (< \Delta_\text{applyTxs})$ slots
+according to [Constraint 1](#eb-reapplication-constraint).
 
 Given that nodes are caught up when they are about to produce or process an RB,
 Praos safety and liveness is thus preserved.
+
+Note that a sizable remainder of $\tau - \sigma_a$ — the honest stake that must
+have received and fully validated a certified EB in order to vote for it — is
+what makes $\Delta_\text{EB}^{\text{W}}$ attainable in the first place, together
+with concrete stake-based sampling of the committee and an appropriate fetching
+policy; see [choosing the quorum threshold](#choosing-quorum-threshold).
 
 ### Protocol Artifacts
 
@@ -692,11 +749,15 @@ RBs are Praos blocks extended to support Leios by optionally announcing EBs in
 their headers and embedding EB certificates in their bodies.
 
 1. **Header additions**:
-   - `announced_eb` (optional): Hash of the EB created by this block producer
-   - `announced_eb_size` (optional): Size in bytes of the announced EB (4 bytes)
-   - `certified_eb` (optional): Single bit indicating whether this RB certifies
-     the EB announced by the previous RB (the EB hash is already available via
-     the previous header's `announced_eb` field)
+   - `eb_references_announcement` (nullable): Hash of the EB created by this
+     block producer, paired with its `eb_size` — the size in bytes of that EB
+     itself: its encoded reference map, not the closure of transactions it
+     refers to (4 bytes). It lets a peer budget the EB fetch before requesting
+     it; the closure's size is the sum of the reference sizes the EB carries,
+     so it is known once the EB has arrived.
+   - `block_body_contains_leios_cert`: Single bit indicating whether this RB
+     certifies the EB announced by the previous RB (the EB hash is already
+     available via the previous header's `eb_references_announcement`)
 
 2. **Body additions**:
    - `eb_certificate` (optional): aggregated certificate proving EB validity
@@ -706,14 +767,14 @@ A [CDDL for ranking blocks](#ranking-block-cddl) is available in Appendix B.
 
 <a id="rb-inclusion-rules" href="#rb-inclusion-rules"></a>**Inclusion Rules**:
 
-- When an RB header sets `certified_eb` to true, the corresponding body must
+- When an RB header sets `block_body_contains_leios_cert`, the body must
   include a matching `eb_certificate`
 - The content rules for RBs are detailed as part of
   [Step 5: Chain Inclusion](#step-5-chain-inclusion)
-- The `certified_eb` bit enables syncing nodes to predict the total size of
-  valid responses to their requests for batches of EBs certified on the
-  historical chain.
-- If the `announced_eb_size` field of an RB header is incorrect, then neither
+- The `block_body_contains_leios_cert` bit enables syncing nodes to predict
+  the total size of valid responses to their requests for batches of EBs
+  certified on the historical chain.
+- If the `eb_size` of an RB header's announcement is incorrect, then neither
   the RB header nor the RB are invalid. But no honest node should vote for the
   EB.
 
@@ -732,8 +793,8 @@ simple structure:
 
 A [CDDL for endorser blocks](#endorser-block-cddl) is available in Appendix B.
 
-The hash referenced in RB headers (`announced_eb` field) is computed from the
-complete EB structure and serves as the unique identifier for the EB.
+The hash referenced in RB headers (`eb_references_announcement`) is computed
+from the complete EB structure and serves as the unique identifier for the EB.
 
 #### Votes and Certificates
 
@@ -754,58 +815,153 @@ voting scheme alongside their existing VRF and KES keys. In the BLS
 implementation described here, this would be a BLS key over the BLS12-381
 elliptic curve.
 
+<a id="key-registration" href="#key-registration"></a>**Key Registration and
+Rotation**: The proposed mechanism is to extend the existing stake pool
+registration certificate to carry the voting key, rather than introduce a
+dedicated certificate or place the key in the block header. Extending the pool
+registration certificate binds the voting key's lifecycle to the pool's —
+registered, re-registered, and retired together — and reuses the authorization
+already required to register a pool, adding no new certificate type or
+witnessing rule. A dedicated certificate would also work but adds a new type
+and lifecycle to specify and maintain; a header-carried key (analogous to the
+VRF key and signed by the KES key) was likewise considered and would let the
+key ride the operational-certificate path, at the cost of requiring the ledger
+to observe block headers.
+
+The registered key material is a public key together with a proof of possession
+carried in an optional `bls_key` field of the pool registration certificate (see
+[Pool Registration](#pool-registration-cddl) in Appendix B). The proof of
+possession is mandatory and verified at registration: BLS aggregate signatures
+are otherwise vulnerable to rogue-key attacks, in which an adversary registers a
+key crafted relative to others' keys so that an aggregate appears to include
+voters who never signed. Only a key with a valid proof of possession may occupy
+a committee seat or contribute to a certificate. Because committee membership is
+stake-based (see [Committee Structure](#committee-structure)), a pool may be
+selected by stake without having registered a valid voting key; such a seat is
+*keyless* — it cannot sign, and any certificate marking a keyless seat as a
+signer must be rejected.
+
+<a id="key-expiry" href="#key-expiry"></a>Voting keys **rotate** on a cadence
+comparable to KES *key rotation* (~90 days on Cardano mainnet), enforced by
+**expiry**: the ledger stops honouring a registered voting key a fixed number of
+epochs after its registration, and a pool that has not re-registered by then
+occupies a *keyless* seat until it does. Expiry takes effect at an epoch
+boundary, like activation, so an epoch's committee has a stable set of usable
+keys throughout. Because the key is carried by the pool registration
+certificate, re-registering it is an ordinary pool re-registration, and the
+registration epoch the expiry is measured from is the epoch in which that
+certificate was accepted.
+
+The expiry period is **not a protocol parameter**: it is derived
+deterministically from the KES setup already fixed in genesis, as
+
+```
+maxKeyAgeEpochs = ceil(slotsPerKESPeriod * maxKESEvolutions / epochLength) + 2
+```
+
+i.e. the KES key lifetime rounded up to whole epochs, plus two epochs for the
+activation delay — a voting key registered now enters the mark snapshot at the
+next epoch boundary and the active committee only at the one after. Pools must
+rotate their KES key on exactly this cadence anyway, so deriving the bound keeps
+voting and operational key rotation on a single schedule by construction, with
+no second knob that could drift out of step. On mainnet the KES rotation period
+is `slotsPerKESPeriod * maxKESEvolutions / epochLength = 18.6` epochs, so the
+bound derives to **21 epochs**. Retuning the cadence therefore means changing
+the KES setup itself, which — like `slotsPerKESPeriod` and `maxKESEvolutions`
+today — requires a hard fork; the expiry never becomes stale relative to the
+rotation schedule it exists to track.
+
+Expiry is judged against the epoch the committee is selected *for*, not the
+epoch its stake snapshot was taken in: a seat's key arrives through a snapshot
+and may have been registered several epochs earlier, while the age bound is
+applied afresh at each epoch boundary.
+
+Expiry is distinct from KES *key evolution* (~12 hours): evolution provides
+forward secrecy within a single key's lifetime and is not required for voting
+keys. Unlike a KES key, which takes effect immediately on the chain it is used
+to build, a voting key must be **activated at an epoch boundary**, because the
+committee is fixed once per epoch from the stake distribution — so a voting
+key's activation resembles that of a VRF key.
+
+A voting key could in principle activate sooner than a VRF key: VRF keys are
+held back to prevent grinding of the leader-election nonce, a concern voting
+keys do not share, so a registered voting key could become active as soon as
+the stake snapshot it appears in stabilizes. The recommended design nonetheless
+**aligns voting-key activation with VRF-key rotation**. Activation is not merely
+an on-chain event — an operator must install the newly-active key on the hot,
+block-producing machine for the epoch in which it becomes effective — so a
+staggered schedule would force an operator who rotates both keys in one epoch to
+perform two separate hot-key swaps in consecutive epochs. Aligning the two
+schedules collapses this into a single swap, trading a slightly longer window in
+which the new key is registered but not yet active for materially simpler key
+handling. A newly registered or rotated key is not eligible to vote until the
+snapshot in which it appears becomes active; a committee that must be live from
+the first epoch (e.g. at genesis) therefore requires its keys to be present in
+the initial stake snapshots.
+
+Because activation is deterministic and epoch-scoped, an operator can install
+the outgoing and incoming key together and let the node **select the right one
+per epoch** rather than swap files at a boundary. Nothing in this specification
+prevents that, and it removes the only step of rotation with a hard deadline;
+the details are left to implementations.
+
 <a id="committee-structure" href="#committee-structure"></a>**Committee
 Structure**: The voting committee for an epoch is determined by **stake-based
-truncation** of the active stake distribution. At the epoch boundary, pools
-are ordered by stake in descending order and selected, in order, until the
-cumulative selected stake reaches a target threshold (or, equivalently, until
-the truncation error falls below a target maximum). The resulting committee
+truncation** of the active stake distribution: it is the **top $N_c$ pools by
+active stake**, where $N_c$ is the `committeeSize` protocol parameter. At the
+epoch boundary, pools are ordered by active stake in descending order (ties
+broken by pool ID in ascending order) and the first $N_c$ are seated; if fewer
+than $N_c$ pools are registered, all of them are seated. The resulting committee
 is fixed for the entire epoch; every committee member is eligible to vote on
-every EB produced within that epoch.
+every EB produced within that epoch, and every vote carries the weight of its
+pool's active stake.
 
-The committee is configured by a *cumulative-stake* (or *maximum-error*)
-protocol parameter, not by a fixed committee count. The realized committee
-size therefore varies with the stake distribution. This is deliberate: a
-stake-shift that flattens the distribution must not lead to
-under-representation of active stake in the committee, because that would
-threaten the security argument. If the distribution flattens enough that the
-realized committee grows beyond what is optimal for voting throughput, that
-cost is paid on the optimistic (certifying) path of the protocol and is
-acceptable. Under-representation is the case the parameter is tuned against.
+Because each seat carries its own pool's stake and the quorum $\tau$ is a
+predicate on stake, a seat count cannot mis-weight or under-represent any pool. It
+only decides how much active stake is *eligible* to vote, and that is the whole of
+what setting it wrong can do: if $N_c$ is too low, the seated pools together hold
+less than $\tau$ of active stake, and then no certificate can meet the threshold
+even when every single committee member votes in favour of the same EB
+announcement.
 
-There is no per-EB sortition. There are no non-persistent voters. Membership is
-determined once per epoch, deterministically, from the stake distribution
-available at the epoch boundary; this matches the cadence of the existing
-VRF-key handling for pool parameters. The rationale for selecting this scheme
-over the alternatives considered (notably wFA^LS) is recorded in [Design
-Decisions](#voting-committee-selection).
+What $N_c$ does leave to governance is *coverage*: the share of active stake held
+by the top $N_c$ pools, written $\sigma(N_c)$, drifts as stake moves between
+pools, and liveness requires it to stay above $\tau$ with headroom for members
+that are offline, [keyless](#key-registration), or too slow to vote within
+$L_\text{vote}$.
+
+$N_c$ is accordingly a **liveness** parameter, not a safety-critical one: it
+decides which pools may vote, never whether a certificate is valid. The quorum
+threshold $\tau$ is the safety-critical parameter of the voting layer: it is the
+predicate a certificate must prove, and must exceed $0.5$ by a clear margin.
+[Feasible Protocol Parameters](#feasible-protocol-parameters) gives the guidance
+for choosing both, and the rationale for this scheme over the alternatives
+considered is recorded in [Design Decisions](#voting-committee-selection).
 
 The certificate accordingly consists of a bitfield indicating which committee
 members signed plus a single aggregated BLS signature. Its size grows linearly
-in committee size, dominated by the bitfield ($\lceil N/8 \rceil$ bytes) plus
+in committee size, dominated by the bitfield ($\lceil N_c/8 \rceil$ bytes) plus
 a fixed signature and overhead.
 
-<a id="vote-structure" href="#vote-structure"></a>**Vote Structure**: All votes
-include the `endorser_block_hash` field that uniquely identifies the target EB:
+<a id="vote-structure" href="#vote-structure"></a>**Vote Structure**: Votes are
+cast on EB announcements, which uniquely identifies an EB extending a
+Praos chain and have the following structure:
 
-Under the stake-based committee scheme, all votes share a single uniform
-structure:
-
-- `slot_no`: Identifier for the voting round and equal to slot number of the RB
-  that announced the target EB.
-- `endorser_block_hash`: Hash of the EB to vote on.
+- `announcing_rb_hash`: Announcement to vote on; a hash of the RB header
+  pointing to an EB via `eb_references_announcement`.
 - `voter_id`: Index into the epoch's stake-based committee (pools ordered by
   descending stake at the epoch boundary; see [Committee
   Selection](#committee-selection))
-- `vote_signature`: BLS signature over `concat(slot_no, endorser_block_hash)`
+- `vote_signature`: BLS signature over `announcing_rb_hash` (see [Signed
+  Message](#signed-message))
 
-Votes do not carry per-EB sortition eligibility proofs. Eligibility is
-determined by epoch-level committee membership and verified by direct lookup
-against the committee derived at the epoch boundary.
+Votes do not carry eligibility proofs. Eligibility is determined by epoch-level
+committee membership and verified by direct lookup against the committee derived
+at the epoch boundary.
 
-Binding the vote signature to `slot_no` in addition to `endorser_block_hash`
-ensures voters validated the EB against the same ledger state it extends when
-certified on chain; recall that multiple RB headers could announce the same EB.
+Binding the vote to `announcing_rb_hash` ensures voters validated the EB against
+the same ledger state it extends when certified on chain; recall that multiple
+RB headers could announce the same EB.
 
 A [CDDL for votes and certificates](#votes-certificates-cddl) is available in
 Appendix B.
@@ -817,18 +973,22 @@ following before accepting the block:
 1. **CDDL Format Compliance**: Certificate structure matches the specification
    format defined in the <a href="#votes-certificates-cddl">Votes and
    Certificates CDDL specification</a> in Appendix B
-2. **Cryptographic Signatures**: The cryptographic signature is valid (BLS
+2. **Cryptographic Signatures**: The aggregate signature verifies, under the
+   signing voters' keys, over the [signed message](#signed-message) (BLS
    signatures in this implementation)
 
 3. **Voter Eligibility**: Each signing voter must be a member of the epoch's
    stake-based committee, selected from the active stake distribution at the
-   epoch boundary.
+   epoch boundary. The announcing and the certifying RB share an epoch by
+   [Step 5](#step-5-chain-inclusion), so only one committee is ever in
+   question.
 
 4. **Stake Verification**: Total voting stake meets the required quorum
    threshold
 
-5. **EB Consistency**: Certificate references the correct EB hash announced in
-   the preceding RB
+5. **Announcement Consistency**: The signed message is the hash of the
+   announcing RB header, which is determined from the certifying RB's chain
+   context rather than carried in the certificate
 
 Formal pen-and-paper algorithms for the voting and certificate scheme are
 given in the [ARC voting crypto review][arc-voting-review] (the scheme in
@@ -882,7 +1042,7 @@ accommodate expanded transaction volume:
 
 <div align="center">
 
-$\text{Mempool} \geq 2 \times (S_\text{RB} + S_\text{EB-tx})$
+$\text{Mempool} \geq 2 \times (\texttt{maxBlockBodySize} + S_\text{EB-tx})$
 
 </div>
 
@@ -1007,10 +1167,12 @@ proof that the EB has received sufficient committee approval.
 
 <a id="certificate-inclusion" href="#certificate-inclusion"></a>**Certificate
 Inclusion**: Block producers creating new RBs include certificates for EBs where
-at least $3 \times L_\text{hdr} + L_\text{vote} + L_\text{diff}$ slots have
-elapsed since the slot of the RB that announced the EB (step 12). This timing
-constraint ensures the certified EB has had sufficient time to diffuse
-throughout the network. See the protocol flow section for detailed
+at least $3 \times L_\text{hdr} + L_\text{vote} + L_\text{diff}$ have elapsed
+since the slot of the RB that announced the EB (step 12), rounded up to a whole
+number of slots as specified in
+[Chain Inclusion](#step-5-chain-inclusion). This timing constraint ensures the
+certified EB has had sufficient time to diffuse throughout the network. See the
+protocol flow section for detailed
 [block production and inclusion rules](#step-5-chain-inclusion).
 
 #### Ledger Management
@@ -1043,18 +1205,25 @@ additional propagation delays during fork switches.
 #### Epoch Boundary
 
 <a id="committee-selection" href="#committee-selection"></a>**Committee
-Selection**: Nodes must compute the voting committee for each
-epoch from the stake distribution available at the epoch boundary. The
-procedure is:
+Selection**: Nodes must compute the voting committee for each epoch from the
+stake distribution available at the epoch boundary. The procedure is:
 
-1. Order pools by active stake, descending.
-2. Accumulate stake until the configured cumulative-stake target $\sigma_c$
-   is reached (equivalently: until the truncation error falls below
-   $\epsilon_c = 1 - \sigma_c$).
-3. Fix the resulting set as the epoch's voting committee.
+1. Order pools by active stake, descending, breaking ties by pool ID ascending
+   (byte-wise on the pool's key hash).
+2. Take the first $N_c$ pools, or all of them if fewer than $N_c$ are
+   registered.
+3. Fix the resulting list as the epoch's voting committee; a pool's position in
+   this order is its seat index, which its votes carry as `voter_id`.
 
 Nodes complete this computation well before voting begins in the new epoch to
 ensure seamless participation.
+
+<a id="pending-announcement" href="#pending-announcement"></a>**Pending
+announcement**: Crossing into a new epoch also retires the announcement the
+chain's tip was carrying. Nodes must reject an RB in the new epoch that
+certifies it, so the first RB of an epoch never carries a certificate, and
+votes already cast for that EB can no longer be redeemed. See
+[Step 5](#step-5-chain-inclusion).
 
 #### Operational certificate issue numbers
 
@@ -1135,8 +1304,9 @@ requires additional message types to:
 As described in [Node Behavior](#node-behavior), existing Praos mini-protocols
 continue to operate with only minor modifications to support Leios. ChainSync
 exchanges RB headers that now include optional fields for EB announcements
-(`announced_eb`) and certifications (`certified_eb`). BlockFetch retrieves RB
-bodies that may contain BLS aggregate certificates (`eb_certificate`) alongside
+(`eb_references_announcement`) and certifications
+(`block_body_contains_leios_cert`). BlockFetch retrieves RB bodies that may
+contain BLS aggregate certificates (`eb_certificate`) alongside
 standard transactions. TxSubmission remains unchanged except for expanded
 mempool capacity to support both RB and EB transaction pools.
 
@@ -1229,9 +1399,11 @@ $L_\text{diff}$ even during a burst of withheld-but-valid messages.
 
 **Concrete Proposal and its Feasibility**
 
-The following four new mini-protocols are proposed for the Leios implementation.
+The following two new mini-protocols are proposed for the Leios implementation.
 This is not the only feasible solution, but this CIP should be amended as
-implementors refine these mini-protocols.
+implementors refine these mini-protocols. The pair specified here is the one
+realized by the Leios prototype and recorded, with wire-level codecs, in the
+[Cardano Blueprint](https://cardano-scaling.github.io/cardano-blueprint/network/index.html).
 
 If the general structure and semantics of mini-protocols is not already
 familiar, see the Chapter 2 "Multiplexing mini-protocols" and Chapter 3
@@ -1249,107 +1421,133 @@ topology results in each relay having many more downstream peers than upstream
 peers. Syncing peers will be discussed below.
 
 <div align="center">
-<a name="figure-6a" id="figure-6a"></a>
+<a name="figure-6" id="figure-6"></a>
 
 ```mermaid
 ---
-title: LeiosAnnounce
+title: LeiosNotify
 ---
 graph LR
    style StIdle fill:PaleGreen,stroke:DarkGreen;
    style StBusy fill:PowderBlue,stroke:DarkBlue;
+   style StQuit fill:PowderBlue,stroke:DarkBlue;
    style StDone fill:SeaShell,stroke:DimGray;
 
-   StBusy["StBusy<br>{ tokens := N }"]
+   StIdle -->|MsgLeiosNotificationRequestNext| StBusy
+   StBusy -->|MsgLeiosBlockAnnouncement| StIdle
+   StBusy -->|MsgLeiosBlockOffer| StIdle
+   StBusy -->|MsgLeiosBlockTxsOffer| StIdle
+   StBusy -->|MsgLeiosVotes| StIdle
+   StBusy -->|MsgCanceled| StIdle
 
-   StIdle -->|"MsgLeiosAnnounceRequestNext(N)"| StBusy
-   StBusy -->|"MsgLeiosBlockAnnouncement<br>{ if tokens > 1; tokens −= 1}"| StBusy
-   StBusy -->|"MsgLeiosBlockAnnouncement<br>{ if tokens = 1 }"| StIdle
-
-   StIdle -->|MsgDone| StDone
+   StIdle -->|MsgQuit| StQuit -->|MsgDone| StDone
 ```
 
-<em>Figure 6a: LeiosAnnounce mini-protocol state machine</em>
+<em>Figure 6: LeiosNotify mini-protocol state machine</em>
 
 </div>
 
-The purpose of this first protocol is to diffuse block announcements as fast as
-possible throughout the network. Since these announcements are small and
-latency is the primary concern, a [reactive streams](https://www.reactive-streams.org)
-style request batching is used to ensure that under normal conditions the
-responder can always send without having to wait for a request (intended usage
-for LeiosVotes (below) is to request 1000 initially, then request 100 more
-after each 100 received). Sending the next request before the previous one has
-been fully responded to is not modeled explicitly but supported implicitly via
-protocol pipelining as usual, see below for a definition.
+LeiosNotify diffuses the small, latency-critical Leios objects: the
+announcement of an EB, the offers that tell a peer an EB body or its referenced
+transactions can now be served, and the votes themselves. It is pull-based —
+the client requests the next notification and the server replies with whichever
+is available — and is intended to run pipelined, so that the client has
+requests outstanding at all times and the server can send the moment it has
+something to send.
+
+**Terminating.** The client only has agency in StIdle, so once it has asked for
+a notification it waits in StBusy for a reply the server may have no reason to
+send: under light load there may be nothing to announce for some time. A node
+whose peer governor is demoting an upstream peer from hot to warm has a bounded
+window to close the protocol cleanly, and missing it costs the whole
+connection rather than this mini-protocol alone.
+
+MsgCanceled lets the server answer "nothing for you" and hand agency back,
+so the client is never stranded. MsgQuit lets the client declare it is
+leaving without first draining the replies it has outstanding — it may be
+pipelining many requests, and waiting for each in turn would make shutdown
+latency a function of pipeline depth. MsgDone then closes from StQuit, so
+termination is a handshake rather than a unilateral act by either side.
+
+LeiosFetch needs neither message. Its client holds agency in StIdle whenever
+no response is outstanding, so it closes with a unilateral MsgDone as the
+Praos mini-protocols do.
+
+Votes are delivered directly by LeiosNotify rather than offered and then
+fetched. A vote is small enough that a separate offer/request round-trip would
+cost more latency than the bandwidth it saves, and votes must reach a quorum
+within $L_\text{vote}$. `MsgLeiosVotes` carries a non-empty list so the server
+can bundle when that is the better trade-off; see the discussion of bundling
+heuristics below.
 
 <div align="center">
-<a name="figure-6b" id="figure-6b"></a>
+<a name="figure-7" id="figure-7"></a>
 
 ```mermaid
 ---
-title: LeiosVotes
+title: LeiosFetch
 ---
 graph LR
    style StIdle fill:PaleGreen,stroke:DarkGreen;
-   style StBusy fill:PowderBlue,stroke:DarkBlue;
+   style StBlock fill:PowderBlue,stroke:DarkBlue;
+   style StBlockTxs fill:PowderBlue,stroke:DarkBlue;
    style StDone fill:SeaShell,stroke:DimGray;
 
-   StBusy["StBusy<br>{ tokens := N }"]
-
-   StIdle -->|"MsgLeiosVotesRequestNext(N)"| StBusy
-   StBusy -->|"MsgLeiosVote<br>{ if tokens > 1; tokens −= 1}"| StBusy
-   StBusy -->|"MsgLeiosVote<br>{ if tokens = 1 }"| StIdle
+   StIdle -->|MsgLeiosBlockRequest| StBlock -->|MsgLeiosBlock| StIdle
+   StIdle -->|MsgLeiosBlockTxsRequest| StBlockTxs -->|MsgLeiosBlockTxs| StIdle
 
    StIdle -->|MsgDone| StDone
 ```
 
-<em>Figure 6b: LeiosVotes mini-protocol state machine</em>
+<em>Figure 7: LeiosFetch mini-protocol state machine</em>
 
 </div>
 
-Analog to LeiosAnnounce, LeiosVotes serves the purpose of diffusing votes as
-quickly as possible throughout the network. Since votes are small, no
-separate round-trip for requesting them is needed, downstream just keeps
-supplying the upstream with tokens so that under normal conditions the upstream
-can typically send immediately.
+LeiosFetch carries the large responses and therefore uses the established
+request-response pattern, possibly with mini-protocol pipelining. Note that
+such bulk transfers will be multiplexed on the underlying TCP connection in a
+fair manner based on 64 kB segments, hence the transfer latency is determined
+by the bandwidth-RTT-product as well as the size of the configured TCP send and
+receive buffers.
 
-<div align="center">
-<a name="figure-6c" id="figure-6c"></a>
+A node fetches an announced EB with `MsgLeiosBlockRequest` and then the
+referenced transactions it does not already hold with
+`MsgLeiosBlockTxsRequest`. A syncing node uses the same two messages; it simply
+holds few of the transactions already, so it asks for most of them.
 
-```mermaid
----
-title: LeiosBlockNotify
----
-graph LR
-   style StIdle fill:PaleGreen,stroke:DarkGreen;
-   style StBusy fill:PowderBlue,stroke:DarkBlue;
-   style StDone fill:SeaShell,stroke:DimGray;
+Transactions are addressed by their index within the EB, in a compact bitmap
+form: a map from a 16-bit window index to a 64-bit presence bitmap, encoded
+most-significant-bit first: the presence bitmap's highest bit names the
+window's first transaction, offset 64 times the window index, and each
+subsequent bit names the next transaction in the window. A few hundred bytes
+can thus request every transaction in even the largest EB, while a request
+for a single transaction costs tens of bytes.
+Without a compact addressing scheme, a node needing every transaction of an EB
+would have to send a request about as large as the EB itself.
 
-   StBusy["StBusy<br>{ tokens := N }"]
+The map MUST be non-empty and name at least one transaction and its
+window indices MUST appear in strictly ascending order, which also rules out
+duplicates. Each presence bitmap MUST also be non-zero, since a window with
+nothing requested should simply be omitted from the map. The window index is
+bounded by the fixed maximum number of transactions an EB may reference, not
+by any particular EB's actual transaction count, however a server rejects a
+request naming a transaction it does not hold the same way it rejects a request
+for an EB it does not have.
 
-   StIdle -->|"MsgLeiosBlockNotifyRequestNext(N)"| StBusy
-   StBusy -->|"MsgLeiosBlockOffer<br>{ if tokens > 1; tokens −= 1}<br><br>MsgLeiosBlockTxsOffer<br>{ if tokens > 1; tokens −= 1}"| StBusy
-   StBusy -->|"MsgLeiosBlockOffer<br>{ if tokens = 1 }<br><br>MsgLeiosBlockTxsOffer<br>{ if tokens = 1 }"| StIdle
+> [!NOTE]
+>
+> Earlier drafts also carried batch messages for syncing nodes
+> (`MsgLeiosBlockRangeRequest` and its replies), to amortise the per-message
+> overhead over a whole range of certified EBs. They were never implemented
+> and are no longer planned, so they are not specified here. The cost they
+> were meant to avoid is real and remains open: a node catching up fetches
+> historical EBs one at a time, over messages shaped for the freshest-first
+> live path.
 
-   StIdle -->|MsgDone| StDone
-```
-
-<em>Figure 6c: LeiosBlockNotify mini-protocol state machine</em>
-
-</div>
-
-The last forward information diffusion protocol is LeiosBlockNotify, which
-signals downstream that a previously announced block is now ready for download
-or that its set of referenced transactions is now fully available. Both of
-these may trigger the downstraem to fetch information from the upstream using
-the next protocol below.
-
-It is important to note that the protocols above should be combined with
-pipelining, meaning that the request for the next batch of responses should be
-sent before the previous batch has been delivered. This is instrumental in
-eliminating wait times (and therefore dissemination delays) due to round-trip
-latency between peers.
+Both mini-protocols should be combined with pipelining, meaning that the
+request for the next response should be sent before the previous one has been
+delivered. This is instrumental in eliminating wait times — and therefore
+dissemination delays — due to round-trip latency between peers.
 
 > **Definition of pipelining:**
 >
@@ -1368,56 +1566,7 @@ latency between peers.
 > message that transitions that instance into the switch state, the receive
 > multiplexer selects the next instance.
 
-In the three mini-protocols above, StIdle is the switch state. In case maximum
-buffering commitment shall be made for 1000 responses, one could e.g. choose a
-pipelining depth of 2 with a request count of 500 each or a depth of 10 with a
-request count of 100 each; the latter would keep the worst-case demand level
-higher than the former at the price of sending slightly more data towards the
-responder.
-
-<div align="center">
-<a name="figure-7" id="figure-7"></a>
-
-```mermaid
----
-title: LeiosFetch
----
-graph LR
-   style StIdle fill:PaleGreen,stroke:DarkGreen;
-   style StMultiBlock fill:PowderBlue,stroke:DarkBlue;
-   style StBlockTxs fill:PowderBlue,stroke:DarkBlue;
-   style StDone fill:SeaShell,stroke:DimGray;
-
-   StIdle -->|MsgLeiosMultiBlockRequest| StMultiBlock -->|MsgLeiosBlock| StMultiBlock -->|MsgLeiosNoMoreBlocks| StIdle
-   StIdle -->|MsgLeiosBlockTxsRequest| StBlockTxs -->|MsgLeiosBlockTxs| StIdle
-
-   StIdle -->|MsgDone| StDone
-```
-
-<em>Figure 7: LeiosFetch mini-protocol state machine</em>
-
-</div>
-
-The LeiosFetch protocol is used to request large responses from upstream and
-therefore uses the established request-response pattern, possibly with
-mini-protocol pipelining. Note that such bulk transfers will be multiplexed on
-the underlying TCP connection in a fair manner based on 64kB segments, hence
-the transfer latency is determined by the bandwidth-RTT-product as well as the
-size of the configured TCP send and receive buffers.
-
-While the node is catching up with the chain after a restart, it will see Praos
-blocks referencing EBs and use the MsgLeiosMultiBlockRequest to get not only
-the EB but also all transactions referenced therein. When following the current
-state of the chain, it will instead use the MsgLeiosBlockTxsRequest, which
-allows it to fetch either the EB itself (with an empty transaction ID list)
-or a list of transactions referenced by the EB (identified by their sequence
-index in the EB and transmitted in compressed bitmap format). The initial
-proposal for the bitmap representation is inspired by roaring bitmaps:
-
-- a bitmap is a CBOR byte string with the following internal format
-- it is a concatenation of 9-octet slices, where the first octet C names the
-  chunk (for values `C*64..(C+1)*64`) and the following eight octets contain
-  a bitmap of which values of this chunk are in the requested set
+In both mini-protocols above, StIdle is the switch state.
 
 The required exchange between two neighboring nodes is captured by the
 following Information Exchange Requirements table (IER table). For the sake of
@@ -1433,26 +1582,27 @@ not yet received MsgLeiosBlockTxsOffer.
 <div align="center">
 <a name="table-4" id="table-4"></a>
 
-| Sender  | Name                            | Arguments                      | Semantics                                                                                                |
-| ------- | ------------------------------- | ------------------------------ | -------------------------------------------------------------------------------------------------------- |
-| Client→ | MsgLeiosAnnounceRequestNext     | integer N                      | Requests N Leios block announcement                                                                      |
-| ←Server | MsgLeiosBlockAnnouncement       | slot, EB hash, block_height    | The server has seen an EB announcement for this point and block_height                                   |
-| Client→ | MsgLeiosVotesRequestNext        | integer N                      | Requests N Leios votes                                                                                   |
-| ←Server | MsgLeiosVote                    | vote                           | A Leios vote                                                                                             |
-| Client→ | MsgLeiosBlockNotifyRequestNext  | integer N                      | Requests N Leios block notifications                                                                     |
-| ←Server | MsgLeiosBlockOffer              | slot, EB hash, block_height    | The server can immediately deliver this block                                                            |
-| ←Server | MsgLeiosBlockTxsOffer           | slot, EB hash, block_height    | The server can immediately deliver any transaction referenced by this block                              |
-| Client→ | MsgLeiosMultiBlockRequest       | list of EB hashes              | Requests the EBs and all referenced transactions for the given EB hashes                                 |
-| ←Server | MsgLeiosBlock                   | EB block, list of transactions | A block requested in the previous MsgLeiosMultiBlockRequest                                              |
-| ←Server | MsgLeiosNoMoreBlocks            | $\emptyset$                    | All blocks from the previous MsgLeiosMultiBlockRequest have been delivered                               |
-| Client→ | MsgLeiosBlockTxsRequest         | EB hash, list of integers      | For the referenced EB, request a list of transactions identified by their sequence number within that EB |
-| ←Server | MsgLeiosBlockTxs                | list of transactions           | The transactions from an earlier MsgLeiosBlockTxsRequest                                                 |
+| Protocol    | Sender  | Name                            | Arguments                                                 | Semantics                                                                                                                                                                                                                                                                 |
+| ----------- | ------- | ------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| LeiosNotify | Client→ | MsgLeiosNotificationRequestNext | $\emptyset$                                               | Requests one Leios notification: the announcement of an EB, a delivery offer for a block or its transactions, or votes.                                                                                                                                                   |
+| LeiosNotify | ←Server | MsgLeiosBlockAnnouncement       | RB header that announces an EB                            | The server has seen this EB announcement.                                                                                                                                                                                                                                 |
+| LeiosNotify | ←Server | MsgLeiosBlockOffer              | slot, EB hash, and EB size                                | The server can immediately deliver this block, at the declared size. The size is not redundant with the announcement's `eb_size`: the point alone does not say which announcement is being offered, and two announcements can name one EB in one slot at different sizes. |
+| LeiosNotify | ←Server | MsgLeiosBlockTxsOffer           | slot and EB hash                                          | The server can immediately deliver any transaction referenced by this block.                                                                                                                                                                                              |
+| LeiosNotify | ←Server | MsgLeiosVotes                   | non-empty list of votes                                   | Votes the server has received and considers worth relaying.                                                                                                                                                                                                               |
+| LeiosNotify | ←Server | MsgCanceled                     | $\emptyset$                                               | The server has nothing to notify, and returns agency so the client is not left waiting on a reply that may never come.                                                                                                                                                    |
+| LeiosNotify | Client→ | MsgQuit                         | $\emptyset$                                               | The client is leaving. It may send this with replies still outstanding, so shutdown does not wait on the pipeline to drain.                                                                                                                                               |
+| LeiosNotify | ←Server | MsgDone                         | $\emptyset$                                               | The server acknowledges the quit and the mini-protocol ends.                                                                                                                                                                                                              |
+| LeiosFetch  | Client→ | MsgLeiosBlockRequest            | slot and EB hash                                          | The server must now deliver this block.                                                                                                                                                                                                                                   |
+| LeiosFetch  | ←Server | MsgLeiosBlock                   | EB block                                                  | The block from an earlier MsgLeiosBlockRequest.                                                                                                                                                                                                                           |
+| LeiosFetch  | Client→ | MsgLeiosBlockTxsRequest         | slot, EB hash, and map from 16-bit index to 64-bit bitmap | The server must now deliver these transactions. The given bitmap identifies which of 64 contiguous transactions are requested; the offset of the transaction named by the bitmap's most significant bit is 64 times the given index.                                     |
+| LeiosFetch  | ←Server | MsgLeiosBlockTxs                | list of transactions                                      | The transactions from an earlier MsgLeiosBlockTxsRequest, delivered in request order.                                                                                                                                                                                     |
+| LeiosFetch  | Client→ | MsgDone                         | $\emptyset$                                               | The client is leaving. No two-step handshake is needed here: the client holds agency in StIdle whenever no response is outstanding.                                                                                                                                       |
 
 <em>Table 4: Leios Information Exchange Requirements table (IER table)</em>
 
 </div>
 
-This set of mini-protocols satisfies the above requirements in the following ways.
+This mini-protocol pair satisfies the above requirements in the following ways.
 
 - These mini-protocols have less width than the LocalStateQuery mini-protocol
   and less depth than the TxSubmission mini-protocol. Thus, its structure is not
@@ -1463,9 +1613,12 @@ This set of mini-protocols satisfies the above requirements in the following way
   mini-protocols.
 - Depending on how severely the node must prioritize Praos over Leios, the
   separation of their mini-protocols may simplify the prioritization mechanism.
-  However, urgency inversion means that LeiosFetch may
-  occasionally need to have the same priority as Praos.
-- LeiosAnnounce, LeiosVotes and LeiosFetch can also progress independently, because they are
+  However, urgency inversion means a fetch for an EB that a selectable RB
+  certifies may occasionally need the same priority as Praos: that RB cannot be
+  selected without it. If it would benefit the prioritization implementation,
+  such fetches could be isolated in a third Leios mini-protocol with equal
+  priority to the Praos mini-protocols.
+- LeiosNotify and LeiosFetch can also progress independently, because they are
   separate mini-protocols. A client can therefore receive notifications about
   new Leios data and when it could be fetched from this peer even while a large
   reply is arriving via LeiosFetch. This avoids unnecessary increases in the
@@ -1473,47 +1626,28 @@ This set of mini-protocols satisfies the above requirements in the following way
 - The client can prioritize the youngest of outstanding offers from the peer
   when deciding which LeiosFetch request to send next, as freshest-first
   delivery requires.
-- For LeiosFetch, latency can be optimized by using the established pipelining
-  technique; for the other three protocols an explicit and more powerful
-  approach is chosen in order to avoid any blocking of the sending under
-  nominal circumstances while still placing a strict bound on the maximally
-  outstanding response size.
+- Because the client only has agency in one state, it can pipeline its requests
+  for the sake of latency hiding.
 - The client can request multiple transactions at once, which avoids wasting
   resources on overhead due to the potentially thousands of transactions
   exchanged per EB. (Most EBs' transactions will usually have already arrived
   via the Mempool, but the adversary can prevent that for their EBs.) The
-  EB index-based addressing scheme allows for compact requests for even thousands
-  of transactions: a few kB of MsgLeiosBlockTxsRequest can request
-  every transaction in even the largest EB, while a MsgLeiosBlockTxsRequest for
-  a single transaction would only cost tens of bytes. Without a compact
-  addressing scheme, a node that requires every transaction for some EB would
-  essentially need to send a request that's the same size as the EB itself,
-  which is large enough to be considered an unnecessary risk of increased
-  latency.
-- The client can request multiple votes at once without having to wait for
-  the reception of their identifiers, which avoids wasting resources
-  on overhead due to the hundreds of votes exchanged per EB. Because the first
-  vote in a bundle could have arrived sooner than the last vote in a bundle if
-  it had not been bundled, maximal bundling risks unnecessary increases in
-  latency. Some heuristic will balance the overhead decrease and latency
-  increase, such as the client gradually stops bundling its vote requests as its
-  set of received votes approaches a quorum.
-- The server can bundle votes when submitting them to the multiplexer during
-  the early phase of voting on a given block in order to achieve better
-  bandwidth utilization, and it can switch to individual submissions during the
-  phase where the quorum is close to optimize for minimal latency.
-- MsgLeiosMultiBlockRequest lets syncing nodes avoid wasting resources on
-  overhead due to the (hopefully) high rate of EBs per RB. BlockFetch already
-  bundles its RB requests when syncing, and this message lets LeiosFetch do the
-  same. The starvation detection and avoidance mechanism used by Ouroboros
-  Genesis' Devoted BlockFetch variant can be easily copied for
-  MsgLeiosMultiBlockRequest if Ouroboros Genesis is enabled. Since this request
-  type is meant to be used during sync, the response also contains all
-  referenced transactions — the client won't have them in its mempool anyway.
-- Recall that the `certified_eb` bit enables the client to correctly predict the
-  total payload size of the valid replies to a MsgLeiosMultiBlockRequest. This
-  enables the client to manage its receive buffers, balance load across peers,
-  etc.
+  bitmap-based addressing scheme described above keeps those requests compact.
+- Because votes arrive unsolicited on LeiosNotify, no round-trip is spent on
+  them at all. Bundling several votes into one MsgLeiosVotes trades latency for
+  overhead — the first vote in a bundle could have arrived sooner had it not
+  been bundled — so a server should bundle during the early phase of voting on
+  a block for bandwidth efficiency and switch to individual sends as the quorum
+  approaches, to optimize for minimal latency.
+- Syncing is the weak point of this pair. BlockFetch bundles its RB requests
+  when syncing, and LeiosFetch has no equivalent: a node catching up asks for
+  historical EBs one at a time, over messages shaped for the freshest-first
+  live path, and pays the per-message overhead at the (hopefully) high rate of
+  EBs per RB. Earlier drafts proposed batch messages for exactly this and they
+  were never implemented. The `block_body_contains_leios_cert` bit still lets
+  a client predict the total payload of the EBs certified over a range of RBs,
+  so it can manage receive buffers and balance load across peers whatever
+  shape the eventual remedy takes.
 - A server should disconnect if the client requests an EB (or its transactions)
   the server does not have. For young EBs, a client can avoid this by waiting
   for MsgLeiosBlockOffer (or MsgLeiosBlockTxsOffer) before sending a request.
@@ -1521,16 +1655,11 @@ This set of mini-protocols satisfies the above requirements in the following way
   predecessor's EB would also imply the server has selected that EB, and so must
   be able to serve it. Whether additional restrictions would be useful is not
   yet clear. For example, it seems natural to restrict MsgLeiosBlockRequest and
-  MsgLeiosBlockTxsRequest to young EBs (and perhaps also
-  MsgLeiosMultiBlockRequest to old EBs), but it's not already clear what the
-  benefit would be.
-- If MsgLeiosBlockTxsRequest were restricted to young
-  EBs, then MsgLeiosMultiBlockRequest would not only enable syncing nodes but
-  also the unfortunate node that suffers from a $\Delta^\text{W}_\text{EB}$
-  violation. The protocol design requires that that event is rare or at least
-  confined to a small portion of honest stake at a time. But it will
-  occasionally happen to some honest nodes, and they must be able to recover
-  automatically and with minimal disruption.
+  MsgLeiosBlockTxsRequest to young EBs, but it's not already clear what the
+  benefit would be -- and it would need an answer for the node that suffers a
+  $\Delta^\text{W}_\text{EB}$ violation, which must recover automatically and
+  with minimal disruption even though the event should be rare and confined to
+  a small portion of honest stake at a time.
 - Every Leios object is associated with the slot of an EB, and so has an
   explicit age. This enables freshest-first delivery prioritization. In
   addition, votes of a certain age should no longer diffuse; they are no longer
@@ -1540,7 +1669,7 @@ This set of mini-protocols satisfies the above requirements in the following way
   election and Praos elections have a stochastically low arrival rate, this
   memory bound is low enough to admit existing Cardano infrastructure.
 
-The mini-protocols do not already address the following challenges, but
+The mini-protocol pair does not already address the following challenges, but
 the corresponding enrichments — if necessary — would not contradict the
 Tolerable Implementation Complexity requirement.
 
@@ -1559,6 +1688,16 @@ Tolerable Implementation Complexity requirement.
   infrastructure, but only by splitting the mini-protocol's requests and
   responses into different mini-protocols, which might be prohibitively
   obfuscated.
+- With server-side reordering, LeiosFetch could also be free to interleave small
+  replies with large replies to block/transaction requests. Without it, the
+  collocation of small and large replies in a single mini-protocol with granular
+  states incurs head-of-line blocking. That risks occasionally increasing some
+  key latencies, thereby threatening freshest-first delivery or even motivating
+  inflations of $L_\text{vote}$ and/or $L_\text{diff}$. One easy mitigation
+  would run two instances of LeiosFetch and reserve one for requests that are
+  small and urgent (e.g., small blocks or a few missing transactions); the
+  existing infrastructure would naturally interleave those with the larger
+  and/or less urgent requests.
 
 ### Incentives
 
@@ -1602,19 +1741,25 @@ TPS, providing clear economic incentives for infrastructure upgrades.
 
 ### Clients
 
-Changes proposed for Ouroboros Leios will require changes to the node-to-client
-(N2C) mini-protocols used by client applications throughout the ecosystem.
-Concrete decisions will likely naturally surface through various
-implementations, however some care should be taken to minimize ecosystem
-disruption.
+Ouroboros Leios introduces certified blocks: a cert block's
+on-chain body is empty by convention, with its transactions delivered out of
+band via the certified EB's closure. To minimise ecosystem disruption,
+Leios-aware nodes serve an *inlined* form of each block over LocalChainSync
+(N2C): cert blocks are delivered with the certified EB's transactions spliced
+into the standard segwit segments (`transaction_bodies`,
+`transaction_witness_sets`, `auxiliary_data_set`, `invalid_transactions`). The
+resulting wire shape reuses the [`ranking_block`](#ranking-block-cddl) CDDL,
+so existing N2C clients work unchanged and do not need to learn the Leios
+protocol. The
+"cert ⇒ empty segments" rule that NTN diffusion follows is a producer-side
+convention; it does not apply to N2C deliveries and is not enforced by the
+CDDL. Re-verifying clients should note that for cert blocks the header's
+`block_body_hash` is computed over the on-chain (empty) body, not the inlined
+body served over N2C.
 
 An [Impact Analysis][impact-analysis] has been done and continued discussion is
-necessary. One recommendation is to serve a modified block with "inline" EB
-transactions over LocalChainSync. Additional queries and ledger state may be
-extended to provide Leios specific information to applications. It is assumed
-nodes providing client interfaces will provide the modified block to clients.
-
-A [CDDL for merged blocks](#merged-block-cddl) is available in Appendix B.
+necessary. Additional queries and ledger state may be extended to provide
+Leios specific information to applications.
 
 ## Rationale: How does this CIP achieve its goals?
 
@@ -1925,8 +2070,8 @@ with a set of protocol parameters suitable for running Leios at 200 kB/s of
 transactions, which corresponds to approximately 150 tx/s of transactions of
 sizes typical on the Cardano mainnet. The maximum size of transactions
 referenced by an EB is 12 MB and the stage lengths are
-$3 \times L_\text{hdr} = 3 \text{ slots}$, $L_\text{vote} = 4$, and
-$L_\text{diff} = 7 \text{ slots}$. In order to illustrate the minimal
+$3 \times L_\text{hdr} = 3 \text{ s}$, $L_\text{vote} = 4 \text{ s}$, and
+$L_\text{diff} = 7 \text{ s}$. In order to illustrate the minimal
 infrastructure resources used by Leios at these throughputs, we have limited
 nodes to 4 virtual CPUs each and limited inter-node bandwidth to 10 Mb/s. We
 vary the throughput to illustrate the protocol's behavior in light vs congested
@@ -1939,9 +2084,10 @@ algorithm (known as 'top-stake-fraction' in the simulator configuration). With
 the stake distribution in the `mini-mainnet` topology this results in a
 committee size of 208, less than the ideal size. We therefore also ran it with a
 1500 `midi-mainnet`, derived similarly, which produces a committee size of 448 —
-both lower than the ~916 voters implied by the $\sigma_c = 0.99$ default in
-[Table 7](#table-7) on mainnet stake. The results of all these tests are
-documented in the [2026w18 analysis][2026w18].
+both lower than the $N_c = 900$ seats recommended in [Table 7](#table-7). An
+'everyone votes' mode was run on both topologies to bracket the recommendation
+from above, at 750 and 1500 voters per EB respectively. The results of all these
+tests are documented in the [2026w18 analysis][2026w18].
 
 The table below summarizes the
 results of the simulation experiment. We see that a transaction at the front of
@@ -1976,7 +2122,7 @@ The variability arises from the randomness of the RB production scheduled.
 First, a transaction may has to wait for an RB to be forged; second, a
 transaction referenced by an EB has to wait for the following RB to be forged.
 The EB is discarded, however, if the second RB is produced in fewer than
-$3 \times L_\text{hdr} + L_\text{vote} + L_\text{diff}$ slots after the first
+$3 \times L_\text{hdr} + L_\text{vote} + L_\text{diff}$ after the first
 RB. Thus, both the time to the next RB and the RB following that introduce
 unpredictability in a transaction reaching the ledger under even lightly loaded
 conditions. When the sortition happens to produce RBs too close together,
@@ -2314,12 +2460,14 @@ Operating Costs for further discussion.
 
 The key relation in the proposed protocol is between the voting threshold
 ($\tau = 75\\%$) and propagation delay of EBs ($\Delta_\text{EB}$). The high
-voting threshold ensures that any certified EB is already known to at least 25%
-of honest nodes by the end of $L_\text{vote}$, even assuming 50% adversarial
-stake. This widespread initial knowledge enables the critical network
-assumption: an EB evidently known to >25% of the network will reach the
-remaining (online) honest stake within $L_\text{diff}$ and $\Delta_\text{RB}$,
-so to not impact blockchain safety and liveness.
+voting threshold ensures that any certified EB is already known to at least
+$\tau - \sigma_a$ of honest stake by the end of $L_\text{vote}$ — 25% at
+$\tau = 75\\%$ under the threat model's $\sigma_a = 50\\%$ adversarial stake.
+This widespread initial knowledge enables the critical network assumption: an EB
+evidently known to >25% of the network will reach the remaining (online) honest
+stake within $L_\text{diff}$ and $\Delta_\text{RB}$, so to not impact blockchain
+safety and liveness. Sustaining that seed fraction is the binding constraint on
+$\tau$; see [choosing the quorum threshold](#choosing-quorum-threshold).
 
 **Example Parameter Calculation**
 
@@ -2340,18 +2488,27 @@ Based on the [network timing measurements](#network-characteristics):
 
 **Timing Parameter Calibration:**
 
-- $L_\text{hdr} = 1$ slot: Header diffusion period, where equivocation detection
-  period is $3 \times L_\text{hdr} = 3$ slots (per
+- $L_\text{hdr} = 1$ second: Announcement period, where the equivocation
+  detection period is $3 \times L_\text{hdr} = 3$ seconds (per
   [equivocation detection](#equivocation-detection))
-- $L_\text{vote} = 4$ slots: Since voting begins after $3 \times L_\text{hdr}$,
-  and EB propagation can occur during equivocation detection, nodes only need 4
-  additional slots after $3 \times L_\text{hdr}$ for validation plus margin (per
+- $L_\text{vote} = 4$ seconds: Since voting begins after
+  $3 \times L_\text{hdr}$, and EB propagation can occur during equivocation
+  detection, nodes only need 4 additional seconds after $3 \times L_\text{hdr}$
+  for validation plus margin (per
   [voting period](#voting-period))
-- $L_\text{diff} = 7$ slots: Using the [diffusion period](#diffusion-period)
-  constraint with typical values gives minimum of 4 slots, we use 7 for safety
+- $L_\text{diff} = 7$ seconds: Using the [diffusion period](#diffusion-period)
+  constraint with typical values gives minimum of 4 seconds, we use 7 for safety
   margin
 - **Total certificate inclusion delay:**
-  $3 \times L_\text{hdr} + L_\text{vote} + L_\text{diff} = 3 + 4 + 7 = 14$ slots
+  $3 \times L_\text{hdr} + L_\text{vote} + L_\text{diff} = 3 + 4 + 7 = 14$ seconds
+
+With these example values, a certificate may only be included in an RB at least
+14 slots after the announcing RB at mainnet's one-second slot length. With
+Praos' active slot coefficient of $f = 0.05$, the probability that no RB is
+produced in the intervening 13 slots is $0.95^{13} \approx 51\\%$. Even if every
+RB announces an EB and every timely EB reaches quorum, roughly half of all RBs
+will therefore carry a transaction list directly rather than a certificate. Not
+all transactions go through EBs, even under congestion.
 
 **Simulation-Tested Parameters**
 
@@ -2363,28 +2520,28 @@ consideration of tradeoffs.
 <div align="center">
 <a name="table-7" id="table-7"></a>
 
-| Parameter                                     |      Symbol      |   Feasible value   | Justification                                                                                                                                                                                                                                                  |
-|-----------------------------------------------|:----------------:|:------------------:|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Header diffusion period length                |  $L_\text{hdr}$  |       1 slot       | Per [equivocation detection](#equivocation-detection): accommodates header propagation for equivocation detection. Equivocation detection period is $3 \times L_\text{hdr}$.                                                                                   |
-| Voting period length                          | $L_\text{vote}$  |      4 slots       | Per [voting period](#voting-period): accommodates EB propagation and validation time, with equivocation detection handled separately by $3 \times L_\text{hdr}$.                                                                                               |
-| Diffusion period length                       | $L_\text{diff}$  |      7 slots       | Per [diffusion period](#diffusion-period): minimum calculated as 4 slots with typical network values, use 7 for safety margin.                                                                                                                                 |
-| Endorser-block referenceable transaction size | $S_\text{EB-tx}$ |       12 MB        | Simulations indicate that 200 kB/s throughput is feasible at this block size.                                                                                                                                                                                  |
-| Endorser block max size                       |  $S_\text{EB}$   |       512 kB       | Endorser blocks must be small enough to diffuse and be validated within the voting period $L_\text{vote}$.                                                                                                                                                     |
-| Maximum Plutus steps per endorser block       |        -         |  2000G step units  | Simulations at high transaction-validation CPU usage, but an even higher limit may be possible.                                                                                                                                                                |
-| Maximum Plutus memory per endorser block      |        -         | 7000M memory units | Simulations at high transaction-validation CPU usage, but an even higher limit may be possible.                                                                                                                                                                |
-| Ranking block max size                        |  $S_\text{RB}$   |    90,112 bytes    | This is the current value on the Cardano mainnet.                                                                                                                                                                                                              |
-| Committee stake coverage                      |    $\sigma_c$    |        0.99        | At 99% cumulative stake the committee comprises ~916 pools (mainnet epoch 612), yielding certificates of ~203 B and vote traffic bounded by the stake-distribution tail. See [Alternatives & Extensions](#alternatives--extensions) for the coverage analysis. |
-| Quorum stake threshold                        |      $\tau$      |        0.75        | Votes representing ≥75% of total active stake must sign; ensures certified EBs are attested by >25% of honest stake even with 50% adversarial stake. Must satisfy $\tau < \sigma_c$.                                                                           |
+| Parameter                                         |      Symbol       |   Feasible value   | Justification                                                                                                                                                                                                                                                                                                                                        |
+|---------------------------------------------------|:-----------------:|:------------------:|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Committee size                                    |       $N_c$       |     900 seats      | Covers ~99% of mainnet active stake (890 pools reach 99% at epoch 649), with a 113 B certificate bitfield and a vote count inside the simulated range. See [choosing the committee size](#choosing-committee-size).                                                                                                                                  |
+| Quorum stake threshold                            |      $\tau$       |        0.75        | Votes representing ≥75% of total active stake must sign, so $\tau - \sigma_a = 25\\%$ of honest stake holds every certified EB even at 50% adversarial stake — the seed coverage $\Delta_\text{EB}^{\text{W}}$ and $L_\text{diff}$ assume. Must satisfy $0.5 < \tau < \sigma(N_c)$; see [choosing the quorum threshold](#choosing-quorum-threshold). |
+| Announcement period length                        |  $L_\text{hdr}$   |      1 second      | Per [equivocation detection](#equivocation-detection): accommodates propagation of one announcement (an RB header). Equivocation detection period is $3 \times L_\text{hdr}$.                                                                                                                                                                         |
+| Voting period length                              |  $L_\text{vote}$  |     4 seconds      | Per [voting period](#voting-period): accommodates EB propagation and validation time, with equivocation detection handled separately by $3 \times L_\text{hdr}$.                                                                                                                                                                                     |
+| Diffusion period length                           |  $L_\text{diff}$  |     7 seconds      | Per [diffusion period](#diffusion-period): minimum calculated as 4 seconds with typical network values, use 7 for safety margin.                                                                                                                                                                                                                       |
+| Maximum endorser block size                       |   $S_\text{EB}$   |       512 kB       | Endorser blocks must be small enough to diffuse and be validated within the voting period $L_\text{vote}$.                                                                                                                                                                                                                                           |
+| Maximum total transaction size per endorser block | $S_\text{EB-tx}$  |       12 MB        | Simulations indicate that 200 kB/s throughput is feasible at this block size.                                                                                                                                                                                                                                                                        |
+| Maximum reference script size per endorser block  | $S_\text{EB-ref}$ |       12 MB        | ~11× mainnet's 1 MiB `maxRefScriptSizePerBlock` in absolute terms, but capped at $S_\text{EB-tx}$ rather than the ~11.6× of payload Praos permits, since EB validation must finish within $L_\text{vote}$. Needs the same simulation grounding as the Plutus budgets below.                                                                          |
+| Maximum Plutus steps per endorser block           |         -         |  2000G step units  | Simulations at high transaction-validation CPU usage, but an even higher limit may be possible.                                                                                                                                                                                                                                                      |
+| Maximum Plutus memory per endorser block          |         -         | 7000M memory units | Simulations at high transaction-validation CPU usage, but an even higher limit may be possible.                                                                                                                                                                                                                                                      |
 
 <em>Table 7: Feasible Protocol Parameters</em>
 
 </div>
 
 This design trades a slightly longer total certification time (typically 13-15
-slots) for significant protocol simplification by eliminating complex correction
+seconds) for significant protocol simplification by eliminating complex correction
 mechanisms and ensuring all RB transactions are always valid.
 
-Simulations on mainnet-like topologies indicate that seven slots is more than
+Simulations on mainnet-like topologies indicate that seven seconds is more than
 sufficient to diffuse the transactions, blocks, and votes required by Leios.
 Most nodes receive these in one second or less and even the tardiest nodes
 receive them in under two seconds. The additional diffusion period provides
@@ -2432,14 +2589,104 @@ be no smaller than 500 votes and the quorum should be at least 60% of those
 votes. Under stake-based truncation, the quorum is expressed directly as a
 fraction of total active stake ($\tau$), which is the predicate the security
 argument actually requires. Certificate size is dominated by a bitfield
-($\lceil N/8 \rceil$ bytes) plus a fixed aggregated signature, so larger
+($\lceil N_c/8 \rceil$ bytes) plus a fixed aggregated signature, so larger
 committees add negligible on-chain overhead — the practical constraint on
 committee size shifts from certificate compactness to vote-diffusion traffic
-within $L_\text{vote}$. The committee must cover enough stake ($\sigma_c >
-\tau$) for the quorum to be achievable at all. The quorum stake threshold
-should be kept large enough that an adversary with just under 50% of stake
-cannot form an adversarial quorum, but not so large that honest stake cannot
-reach it.
+within $L_\text{vote}$.
+
+<a name="choosing-quorum-threshold" id="choosing-quorum-threshold"></a>**Choosing
+the quorum threshold**
+
+Of the two voting parameters, only $\tau$ is safety-critical, and it is bounded
+from both sides.
+
+**From below, by safety.** Praos assumes adversarial stake $\sigma_a$ of up to
+50%, and an honest pool votes only after receiving and fully validating the EB.
+Whatever $\tau$ exceeds that assumption, $\tau - \sigma_a$, is therefore honest
+stake provably holding every certified EB when $L_\text{vote}$ ends, and it is
+that remainder which enables the Leios security assumption: it is the coverage the
+[certified EB transmission constraint](#certified-eb-transmission-constraint)
+measures $\Delta_\text{EB}^{\text{W}}$ from. Fall short and an adversary can have
+an EB certified while withholding it from all but a sliver of honest stake,
+delaying that EB's closure past the $\Delta_\text{RB}$ bound Praos assumes, which
+is a Praos safety failure rather than a Leios throughput loss. Below $\tau = 0.5$
+the bound fails outright, since two disjoint sets of voters could each reach a
+quorum and certify conflicting EBs; a threshold in the 50s clears that only
+nominally and leaves nothing for the assumption above.
+
+**From above, by liveness.** Certification needs $\tau$ of total active stake to
+vote, and only $\sigma(N_c)$ of it is seated, so an adversary that simply declines
+to vote prevents certification outright with $\sigma(N_c) - \tau$ of stake. Raising
+$\tau$ shrinks that budget one-for-one, and the $1 - \sigma(N_c)$ outside the
+committee has already spent part of it.
+
+$\tau = 0.75$ splits these bounds evenly: 25 points above the 50% adversarial
+stake Praos tolerates, against a ~24 point abstention budget at
+$\sigma(N_c) = 0.99$. It is suggested as a starting value on that basis, to be
+revisited once operational data narrows either side.
+
+<a name="choosing-committee-size" id="choosing-committee-size"></a>**Choosing
+the committee size**
+
+$N_c$, by contrast, is not safety-critical. It cannot admit a certificate that
+$\tau$ would reject, because the quorum predicate is evaluated on stake and the
+certificate proves it; a mis-set $N_c$ only changes which pools may vote, and so
+whether a quorum can be reached at all. Getting it wrong costs Leios liveness
+and thus only throughput, never safety, so it can be governed on observed
+coverage by weighing two factors against each other. Its cost is exact and known
+in advance: $N_c$ votes on the wire per EB and a $\lceil N_c/8 \rceil$-byte
+bitfield per certificate. Its benefit is the stake it covers, $\sigma(N_c)$,
+which fixes the abstention budget $\sigma(N_c) - \tau$: the stake that can
+decline to vote before no quorum can form. Stake outside the committee, $1 -
+\sigma(N_c)$, already counts against reaching $\tau$, so a smaller committee
+spends that budget before an adversary has to do anything.
+
+Both factors are read off the prevailing stake distribution. The table below
+does so for the mainnet active-stake snapshot of epoch 649 (2,680 pools sharing
+21.5 B ADA) taken from a chain explorer ([Kleioscan stake-distribution
+analytics][kleioscan-stake]). Percentile P*n* denotes the smallest committee
+whose coverage reaches *n* percent of active stake, so $\sigma(N_c)$ on each row
+is that percentile.
+
+<div align="center">
+<a name="table-7a" id="table-7a"></a>
+
+| Percentile | Seats $N_c$ | Cert bitfield | Note                                                      |
+|------------|------------:|--------------:|-----------------------------------------------------------|
+| P50        |         160 |          20 B | Nakamoto coefficient; absolute floor for any valid $\tau$ |
+| P75        |         302 |          38 B | Floor at $\tau = 0.75$: quorum would require unanimity    |
+| P90        |         467 |          59 B | 15 points of headroom over $\tau$                         |
+| P95        |         590 |          74 B | 20 points of headroom                                     |
+| P98        |         759 |          95 B | 23 points of headroom                                     |
+| **P99**    |     **890** |     **112 B** | **Recommended ceiling**; remaining 1,790 pools hold <1%   |
+| P99.5      |       1,013 |         127 B | +123 seats buys +0.5 points of coverage                   |
+| P100       |       2,680 |         335 B | Every registered pool ("everyone votes")                  |
+
+<em>Table 7a: Seats needed to reach each stake percentile, and what they cost
+(mainnet epoch 649)</em>
+
+</div>
+
+Two bounds fall out of this:
+
+- **Floor.** $\sigma(N_c)$ must exceed $\tau$, or the abstention budget is
+  negative and no quorum can form at all. Today that is the $\tau$ percentile,
+  P75 ≈ 302 seats, and since $\tau > 0.5$ is itself required the floor never
+  falls below P50, the 160 seats of the Nakamoto coefficient. This is a hard
+  floor rather than an operating point: at exactly $\tau$ every seated pool must
+  vote and be reachable within $L_\text{vote}$, so a practical choice leaves
+  budget for pools that are offline, [keyless](#key-registration), or slow.
+- **Ceiling.** Beyond P99 the distribution has nothing left to give: 1,790 of
+  2,680 pools together hold under 1% of active stake, so each further seat buys a
+  vanishing amount of budget for a full extra vote per EB on the wire.
+
+$N_c = 900$ in [Table 7](#table-7) rounds up the P99 ceiling, buying an
+abstention budget of ~24 points at $\tau = 0.75$. It also stays inside the range
+vote diffusion has been simulated on mainnet-like topologies at, up to 1,500
+voters per EB (see the [caveat](#voting-committee-selection) in Design
+Decisions). Coverage drifts slowly enough that the choice rarely needs
+revisiting: 99% coverage implied ~916 pools at epoch 612 against 890 at epoch
+649.
 
 <a name="operating-costs"></a>**Operating costs**
 
@@ -2583,9 +2830,9 @@ A stake cutoff is required: allowing every registered SPO to vote ("Everyone
 votes") leaves the committee size unbounded and vulnerable to an adversary
 registering pools to inflate vote traffic. Moreover, under realistic
 Pareto-distributed stake the marginal security gain of including additional
-small pools diminishes rapidly: on mainnet at epoch 612, 916 pools already cover
-99% of active stake while the remaining ~2,000 pools share ~1%. A
-cumulative-stake threshold ($\sigma_c$) captures this naturally.
+small pools diminishes rapidly: on mainnet at epoch 649, 890 pools already cover
+99% of active stake while the remaining 1,790 pools share under 1%. A committee
+size ($N_c$) chosen against that distribution captures this directly.
 
 Given a stake cutoff, two committee-selection schemes were seriously considered:
 **stake-based truncation** (the scheme specified above) and **wFA^LS** (weighted
@@ -2598,7 +2845,7 @@ CIP corresponds to "Truncation" in that report.
 |---------------------------------------|------------------------------------|---------------------------------------------------------------------|
 | Voter set per epoch                   | Top-stake committee (bounded)      | Persistent voters + per-EB non-persistent                           |
 | Certificate format                    | Bitfield + aggregated signature    | Bitfield of PVs + per-NPV eligibility proofs + aggregated signature |
-| Committee size (mainnet ep. 612)      | 916 (top-stake at 99% cumulative)  | 481 PV + 94 NPV                                                     |
+| Committee size (mainnet ep. 612)      | 916 seats (top-stake at 99% stake) | 481 PV + 94 NPV                                                     |
 | Certificate size                      | ~203 B                             | ~6.8 kB                                                             |
 | Cert verification                     | ~2 ms                              | ~10 ms                                                              |
 | Vote size                             | 94 B                               | 94 B (PV) / 171 B (NPV)                                             |
@@ -2629,17 +2876,42 @@ stake data.)
   voters regardless, where both schemes are equally exposed.
 - **Reversibility.** The committee scheme can be changed in an intra-era
   hard-fork via a protocol parameter, provided the parameter is chosen to
-  generalize across schemes (the cumulative-stake / maximum-error parameter
-  proposed here does). Locking in stake-based truncation now does not foreclose
-  future revisitation if simulation or operational data warrant it.
+  generalize across schemes. A seat count ($N_c$) does: every scheme considered
+  here is naturally parameterized by how many seats it fills (wFA^LS by its
+  persistent and non-persistent seat counts, wFA^IID by its bounded per-EB vote
+  count), whereas a cumulative-stake target only has a meaning under truncation.
+  Locking in stake-based truncation now does not foreclose future revisitation if
+  simulation or operational data warrant it.
 
 The adaptive-security argument above is contingent on BLS key rotation
-(Appendix A requirement 2). The on-chain mechanism for registering rotations
-— likely an extension of the existing pool-registration certificate path with
-epoch-boundary activation — is left to a follow-up PR amending this CIP.
-Until that mechanism is specified, the static-vs-adaptive distinction
-collapses for *all* schemes considered here (stake-based truncation, wFA^LS,
-and All-vote alike), so the relative comparison above is unaffected.
+(Appendix A requirement 2). The on-chain mechanism — extending the pool
+registration certificate to carry the voting key, with epoch-boundary
+activation aligned to VRF-key rotation — is specified under [Key Registration
+and Rotation](#key-registration). The static-vs-adaptive distinction applies
+equally to *all* schemes considered here (stake-based truncation, wFA^LS, and
+All-vote alike), so the relative comparison above is unaffected.
+
+**Why the committee is sized directly.** Earlier drafts configured the committee
+by a cumulative-stake target ($\sigma_c$) and let the seat count follow, to guard
+against a flattening stake distribution under-representing active stake in the
+committee. That concern belonged to wFA^LS, not to the cutoff: local sortition
+**sampled** the distribution for its non-persistent seats, so a fixed seat count
+had to be sized against the sampling error, and a flatter distribution really did
+degrade how well the drawn seats represented stake. Stake-based truncation draws
+nothing. Each seat is one pool and carries exactly that pool's stake, the quorum
+$\tau$ is evaluated on stake rather than on head count, and a certificate proves
+the stake predicate directly, so no seat count, fixed or otherwise, can mis-weight
+a pool.
+
+What a seat count does determine is how much stake is eligible at all, which
+under a flattening distribution means less coverage rather than distorted
+coverage. That is a liveness margin, not a security property: it is bounded below
+by $\tau$, has ~24 points of headroom at the recommended value, drifts over
+epochs rather than blocks, and is readable off the chain at any time. Sizing the
+committee directly therefore lets governance hold constant the quantity the
+network must budget for, votes per EB and certificate bytes, and absorb stake
+drift in the quantity that has slack. [Choosing the committee
+size](#choosing-committee-size) works this through on current mainnet stake.
 
 **wFA^IID as a forward-looking option.** A variant **wFA^IID** (Fait Accompli
 with IID stake-proportional sampling for non-persistent seats) is recorded here
@@ -2658,13 +2930,15 @@ certificate-size advantage.
 
 **Caveat:** Network-level simulations confirming that vote diffusion at the
 expected vote counts does not exceed the $L_{\text{vote}}$ budget have so far
-been run on the [mini-mainnet][mini-mainnet] topology, and also on a similarly-
-derived `midi-mainnet` with 1500 nodes, where both schemes behave
-identically.  To push the committee size to its limits, we also simulated an
+been run on the [mini-mainnet][mini-mainnet] topology (750 nodes), and also on a
+similarly-derived `midi-mainnet` with 1500 nodes, where both schemes behave
+identically. To push the committee size to its limits, we also simulated an
 'everyone votes' mode - literally everyone, even relays - giving a committee
-size of 750 and 1500 respectively.  Even then, the protocol performed as
-expected, showing that committee size is not a significant factor in performance.
-Full results are available in the [2026w18 analysis][2026w18].
+size of 750 and 1500 respectively. Even then, the
+protocol performed as expected, showing that committee size is not a significant
+factor in performance. **1500 votes per EB is therefore the largest cardinality
+analysed**, which brackets the $N_c = 900$ seats recommended in [Table
+7](#table-7). Full results are available in the [2026w18 analysis][2026w18].
 
 #### Transaction References in Endorser Blocks
 
@@ -2913,6 +3187,9 @@ usual mechanisms of governing a hard-fork will be employed.
 [cps-18]:
   https://github.com/cardano-foundation/CIPs/blob/master/CPS-0018/README.md
   "CPS-18: Greater transaction throughput"
+[cip-9]:
+  https://github.com/cardano-foundation/CIPs/blob/master/CIP-0009/README.md
+  "CIP-9: Protocol Parameters"
 [leios-paper]:
   https://eprint.iacr.org/2025/1115.pdf
   "Ouroboros Leios: Design Goals and Concepts"
@@ -2925,6 +3202,12 @@ usual mechanisms of governing a hard-fork will be employed.
 [arc-voting-review]:
   https://github.com/input-output-hk/ouroboros-leios/blob/41cefc99a/docs/arc-voting-crypto-review.pdf
   "ARC voting crypto review: All-vote, Truncation, and wFA^LS comparison"
+[bls-sig-draft]:
+  https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-bls-signature-05
+  "BLS Signatures (IRTF CFRG draft 05)"
+[kleioscan-stake]:
+  https://kleioscan.com/#/mainnet/analytics/stake
+  "Kleioscan: mainnet active-stake distribution analytics"
 
 
 
@@ -3105,40 +3388,54 @@ proofs-of-possession) used by Leios voting and certification.
 ```diff
  ranking_block =
    [ header                   : block_header
-   , transaction_bodies       : [* transaction_body]
-   , transaction_witness_sets : [* transaction_witness_set]
-   , auxiliary_data_set       : {* transaction_index => auxiliary_data}
-   , invalid_transactions     : [* transaction_index]
-+  , ? eb_certificate         : leios_certificate
+   , block_body
    ]
 
-block_header =
+ block_body =
+   [ transactions             : [* block_transaction]
++  , leios_certificate        : leios_certificate/ nil
+   ]
+
+ block_header =
    [ header_body              : block_header_body
    , body_signature           : kes_signature
    ]
 
  block_header_body =
-   [ block_number             : uint
-   , slot                     : slot_no
-   , prev_hash                : hash32
-   , issuer_vkey              : vkey
-   , vrf_vkey                 : vrf_vkey
-   , vrf_result               : vrf_cert
-   , block_body_size          : uint
-   , block_body_hash          : hash32
-+  , ? ( announced_eb         : hash32
-+      , announced_eb_size    : uint32
-+      )
-+  , ? certified_eb           : bool
+   [ block_number                   : uint
+   , slot                           : slot_no
+   , prev_hash                      : hash32
+   , issuer_vkey                    : vkey
+   , vrf_vkey                       : vrf_vkey
+   , vrf_result                     : vrf_cert
+   , block_body_size                : uint
+   , block_body_hash                : hash32
+   , operational_cert
+-  , protocol_version
++  , header_version_info
++  , block_body_contains_leios_cert : bool
++  , eb_references_announcement     : eb_references_announcement/ nil
    ]
+
++eb_references_announcement =
++  [ eb_hash : hash32
++  , eb_size : uint .size 4 ; size of the EB references
++  ]
 ```
+
+The certificate is likewise a **nullable field that is always present**, not
+an optional trailing item, and the same holds in the header. Both header
+fields are present in every Dijkstra header rather than optional trailing
+items: `block_body_contains_leios_cert` is a plain `bool` and
+`eb_references_announcement` is a nullable group. A header is fixed-shape, so
+a decoder never has to infer which trailing field it is looking at, and the
+announcement's two components travel together as one group that is either
+wholly there or `nil`.
 
 <a id="endorser-block-cddl" href="#endorser-block-cddl">**Endorser Block**</a>
 
 ```cddl
-endorser_block =
-  [ transaction_references   : omap<hash32, uint16>
-  ]
+endorser_block = omap<hash32, uint .size 4>   ; transaction references
 
 ; Ordered map type definition
 ; An omap behaves like a map but preserves insertion order and prevents duplicate keys
@@ -3148,81 +3445,69 @@ omap<K, V> = {* K => V}  ; Order-preserving map with unique keys
 ; Legacy reference structure (for documentation)
 ; tx_reference =
 ;   [ tx_hash                  : hash32     ; Hash of complete transaction bytes
-;   , tx_size                  : uint16     ; Transaction size in bytes
+;   , tx_size                  : uint .size 4 ; Transaction size in bytes
 ;   ]
 ```
 
-<a id="merged-block-cddl" href="#merged-block-cddl">**Merged Block**</a>
+The endorser block **is** the map; it is not wrapped in an enclosing array.
+This matters beyond encoding tidiness: an EB's identifier is the hash of
+exactly these bytes, so a redundant wrapper would change which block a hash
+denotes.
 
-```diff
-+ merged_block =
-+   [ header                   : block_header
-+   , transaction_bodies       : [* transaction_body]
-+   , transaction_witness_sets : [* transaction_witness_set]
-+   , auxiliary_data_set       : {* transaction_index => auxiliary_data}
-+   , ? eb_certificate         : leios_certificate
-+   , ? eb_tx_references       : [* tx_reference]
-+   ]
-
-+ block_header =
-+   [ header_body              : block_header_body
-+   , body_signature           : kes_signature
-+   ]
-
-+ block_header_body =
-+   [ block_number             : uint
-+   , slot                     : slot_no
-+   , prev_hash                : hash32
-+   , issuer_vkey              : vkey
-+   , vrf_vkey                 : vrf_vkey
-+   , vrf_result               : vrf_cert
-+   , block_body_size          : uint
-+   , block_body_hash          : hash32
-+   , ? ( announced_eb         : hash32
-+       , announced_eb_size    : uint32
-+       )
-+   , ? certified_eb           : bool
-+   ]
-
-+ ; Reference structures
-+ tx_reference =
-+  [ tx_hash                  : hash32     ; Hash of complete transaction bytes
-+  , tx_size                  : uint16     ; Transaction size in bytes
-+  ]
-```
+The declared size is a 32-bit quantity: a 16-bit size would cap an endorsable
+transaction at 64 KiB, which the `maxTxSize` protocol parameter is free to
+exceed.
 
 <a id="votes-certificates-cddl" href="#votes-certificates-cddl">**Votes and
 Certificates**</a>
 
 ```cddl
 leios_certificate =
-  [ slot_no
-  , endorser_block_hash
-  , signers               : bytes          ; bitfield over the epoch's committee, MSB-first; bit i set iff voter_id = i signed
-  , aggregated_signature  : leios_bls_signature
+  [ signers               : bytes .size (0 .. 8192)  ; bitfield over the epoch's committee, MSB-first; bit i set iff voter_id = i signed
+  , signature             : leios_signature
   ]
 
 leios_vote =
-  [ slot_no
-  , endorser_block_hash
-  , voter_id             : uint           ; index into the epoch's stake-based committee
-  , vote_signature       : leios_bls_signature
+  [ announcing_rb_hash    : hash32           ; the signed message; hash of the RB header announcing the EB
+  , voter_id              : uint .size 2     ; index into the epoch's stake-based committee
+  , vote_signature        : leios_bls_signature
   ]
-  
-endorser_block_hash = hash32
 ```
 
+Neither structure repeats the announcing RB's slot or the EB hash. A vote is
+verified against the `announcing_rb_hash` it carries, and a certificate is
+verified against the announcing RB determined from the certifying RB's own chain
+context, so both are redundant on the wire.
+
+Both widths are bounded, so a decoder can reject a malformed structure before
+doing any work on it. `voter_id` is two bytes because `committeeSize` is, and
+`signers` is capped at 8192 bytes — the bitfield for the largest committee a
+two-byte seat index can address.
+
 The `signers` bitfield is `⌈N/8⌉` bytes where `N` is the committee size for the
-epoch in which the announcing RB was produced. Both the committee and `N` are
-derived deterministically from the active stake distribution (see [Committee
-Selection](#committee-selection)), so no per-vote eligibility proof is carried
-in either the vote or the certificate.
+epoch in which the announcing RB was produced: the `committeeSize` protocol
+parameter $N_c$, or the number of registered pools if that is smaller. The
+committee itself is derived deterministically from the active stake distribution
+(see [Committee Selection](#committee-selection)), so no per-vote eligibility
+proof is carried in either the vote or the certificate.
 
 Leios uses **BLS12-381 MinSig** (small signature, large verification key):
 
 - Verification key: compressed G2 = 96 bytes
 - Signature: compressed G1 = 48 bytes
 - Proof-of-possession: compressed G1 = 48 bytes
+
+<a id="signed-message" href="#signed-message"></a>**Signed Message**: A vote
+signs, and a certificate verifies, the 32 bytes of `announcing_rb_hash`
+themselves, not their CBOR encoding. Leios uses the proof-of-possession
+ciphersuites of the [IETF BLS signature draft][bls-sig-draft] for MinSig:
+
+- Votes and certificates use the DST `BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_`.
+- A proof of possession signs the compressed 96-byte verification key under the
+  DST `BLS_POP_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_`.
+
+Every vote for an announcement signs the same message, which is what lets a
+certificate aggregate them into one signature.
 
 MinSig is chosen because vote traffic — not certificate size — dominates the
 on-wire cost of the voting layer once the certificate collapses to a single
@@ -3235,9 +3520,90 @@ wire at vote time.
 ```cddl
 ; BLS12-381 MinSig encodings for Leios
 leios_bls_verification_key = bytes .size 96
-leios_bls_signature        = bytes .size 48
-leios_bls_pop              = bytes .size 96
+leios_bls_signature        = bytes .size 48  ; a vote's, on the wire
+leios_signature            = bytes .size 48  ; a certificate's, on the chain
+leios_bls_pop              = bytes .size 48
 ```
+
+<a id="pool-registration-cddl" href="#pool-registration-cddl">**Pool
+Registration**</a>
+
+Registering a voting key extends the existing stake pool registration
+certificate with an optional `bls_key` field that may also be `nil` (for
+backwards compatibility). A pool that has not registered a voting key occupies a
+*keyless* committee seat (see [Key Registration and
+Rotation](#key-registration)):
+
+
+```diff
+ pool_registration_cert = (3, pool_params)
+
+ pool_params =
+   (   operator       : pool_keyhash
+   ,   vrf_keyhash    : vrf_keyhash
++  , ? bls_key        : bls_key/ nil
+   ,   pledge         : coin
+   ,   cost           : coin
+   ,   margin         : unit_interval
+   ,   reward_account : reward_account
+   ,   pool_owners    : set<addr_keyhash>
+   ,   relays         : [* relay]
+   ,   pool_metadata  : pool_metadata/ nil
+   )
+
++bls_key =
++  [ bls_pubkey           : leios_bls_verification_key
++  , bls_possession_proof : leios_bls_pop
++  ]
+```
+
+<a id="protocol-parameters-cddl" href="#protocol-parameters-cddl">**Protocol
+Parameters**</a>
+
+The parameters of [Table 3](#table-3) are added to the Dijkstra era's
+`protocol_param_update` map, so that each is updatable through the existing
+governance action. The keys below are those of the `cardano-ledger`
+implementation:
+
+```diff
+ protocol_param_update =
+   { ? 0  : coin                   ; minfeeA
+     ...
+   , ? 38 : max_pledge_leverage    ; max pledge leverage
+   , ? 39 : unit_interval          ; min pool margin
++  , ? 40 : uint .size 4           ; leios announcement period length in ms
++  , ? 41 : uint .size 4           ; leios vote period length in ms
++  , ? 42 : uint .size 4           ; leios diffusion period length in ms
++  , ? 43 : uint .size 2           ; leios committee size
++  , ? 44 : unit_interval          ; leios quorum stake threshold
++  , ? 45 : uint .size 4           ; max endorser block references size
++  , ? 46 : uint .size 4           ; max endorser block txs size
++  , ? 47 : ex_units               ; max endorser block ex units
++  , ? 48 : uint .size 4           ; max ref script size per endorser block
+   }
+```
+
+Mapping these onto [Table 3](#table-3):
+
+| CDDL key | Symbol            | Table 3 parameter                                |
+|----------|-------------------|--------------------------------------------------|
+| 40       | $L_\text{hdr}$    | Announcement period length                        |
+| 41       | $L_\text{vote}$   | Voting period length                              |
+| 42       | $L_\text{diff}$   | Diffusion period length                           |
+| 43       | $N_c$             | Committee size                                    |
+| 44       | $\tau$            | Quorum stake threshold                            |
+| 45       | $S_\text{EB}$     | Maximum endorser block size                       |
+| 46       | $S_\text{EB-tx}$  | Maximum total transaction size per endorser block |
+| 47       | -                 | Maximum Plutus steps and memory per endorser block |
+| 48       | $S_\text{EB-ref}$ | Maximum reference script size per endorser block  |
+
+Two encoding notes. The three timing parameters are stated in **seconds**
+throughout this document because that is the unit the protocol's timing
+arguments reason in, but they are **encoded in milliseconds** on the wire so
+that sub-second values remain expressible independently of `slotLength`. The
+per-EB Plutus step and memory budgets share a single `ex_units` pair (key 47),
+mirroring the existing `max tx ex units` and `max block ex units` parameters,
+rather than occupying two keys.
 
 ## Copyright
 
