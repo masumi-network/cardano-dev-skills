@@ -1,6 +1,6 @@
 ---
 title: "Blockchain Providers"
-description: "Connect to Cardano with Blockfrost, Koios, Ogmios, Maestro, UTxO RPC, and Bitcoin with Blockstream, and more. Unified provider interface for data fetching and transaction submission."
+description: "Mesh providers fetch chain data and submit transactions: the Blockfrost API (hosted by Demeter), Koios, Maestro, Nexus, Ogmios, UTxO RPC and Yaci for Cardano, Blockstream for Bitcoin."
 icon: CloudIcon
 ---
 
@@ -12,9 +12,9 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 
-Providers are the bridge between your application and the blockchain. They handle data fetching, transaction submission, and blockchain queries so you can focus on building your application.
+A Mesh provider is the object that connects your application to a blockchain: it fetches UTxOs and protocol parameters, evaluates scripts and submits transactions. Every Cardano provider implements the same interfaces, so you can swap one for Koios, Maestro or your own node without changing transaction code.
 
-## Overview
+## Which provider should I use?
 
 MeshJS supports multiple blockchain data providers, each with different strengths:
 
@@ -22,13 +22,15 @@ MeshJS supports multiple blockchain data providers, each with different strength
 
 | Provider | Best For | Key Features |
 |----------|----------|--------------|
-| [Blockfrost](/providers/blockfrost) | Production apps | 100+ APIs, reliable infrastructure |
+| [Blockfrost](/providers/blockfrost) | Hosted REST API through Demeter, or your own Blockfrost backend | 100+ endpoints, mainnet, preprod and preview, free tier on Demeter |
 | [Koios](/providers/koios) | Open-source projects | Free tier, distributed architecture |
-| [Maestro](/providers/maestro) | DeFi applications | Enterprise-grade, turbo submit |
+| [Maestro](/providers/maestro) | Hosted API | Submit, turbo submit and script evaluation |
+| [Nexus](/providers/nexus) | Hosted or self-hosted Cardano API | REST queries, submit, and script evaluation |
 | [UTxORPC](/providers/utxorpc) | High performance | gRPC protocol, minimal overhead |
 | [Ogmios](/providers/ogmios) | Self-hosted nodes | WebSocket API, local deployment |
 | [Yaci](/providers/yaci) | Local development | Custom devnets, fast iteration |
 | [Hydra](/providers/hydra) | Layer 2 scaling | High throughput, low latency |
+| [Iagon Insight](/providers/iagon-insight) | Mainnet apps | Data, submit and evaluate in one, Blockfrost and Koios compatible |
 | [Offline Fetcher](/providers/offline-fetcher) | Testing | No network required, mock data |
 | [Offline Evaluator](/providers/offline-evaluator) | Script testing | Plutus evaluation, cost analysis |
 
@@ -37,9 +39,9 @@ MeshJS supports multiple blockchain data providers, each with different strength
 | Provider | Best For | Key Features |
 |----------|----------|--------------|
 | [Blockstream](/providers/bitcoin-blockstream) | Development & prototyping | No API key, free public Esplora API |
-| [Maestro Bitcoin](/providers/bitcoin-maestro) | Production applications | Enterprise-grade, higher rate limits |
+| [Blockstream Enterprise](/providers/bitcoin-blockstream-enterprise) | Production applications | OAuth API keys, authenticated Esplora hosts |
 
-## Quick Start
+## How do I set up a provider?
 
 Install MeshJS and choose a provider:
 
@@ -47,12 +49,14 @@ Install MeshJS and choose a provider:
 npm install @meshsdk/core
 ```
 
-Initialize your provider:
+Initialize your provider. This one uses the Blockfrost API on a <Link href="https://demeter.run/docs/blockfrost">Demeter</Link> preprod port, with your Demeter key in the host:
 
 ```tsx
 import { BlockfrostProvider } from "@meshsdk/core";
 
-const provider = new BlockfrostProvider("<YOUR_API_KEY>");
+const provider = new BlockfrostProvider(
+  "https://<YOUR_DEMETER_API_KEY>.cardano-preprod.blockfrost-m1.dmtr.host/api/v0",
+);
 ```
 
 Use the provider to fetch blockchain data:
@@ -99,7 +103,7 @@ interface IEvaluator {
 ## Choosing a Provider
 
 **For production applications:**
-- Use [Blockfrost](/providers/blockfrost) or [Maestro](/providers/maestro) for reliable, managed infrastructure
+- Use [Blockfrost on Demeter](/providers/blockfrost), [Maestro](/providers/maestro) or [Nexus](/providers/nexus) for managed infrastructure
 - Consider [UTxORPC](/providers/utxorpc) if you need maximum performance
 
 **For development and testing:**
@@ -115,7 +119,7 @@ interface IEvaluator {
 
 **For Bitcoin applications:**
 - Use [Blockstream](/providers/bitcoin-blockstream) for free, zero-config access to mainnet and testnet
-- Use [Maestro Bitcoin](/providers/bitcoin-maestro) for enterprise rate limits and production SLAs
+- Use [Blockstream Enterprise](/providers/bitcoin-blockstream-enterprise) when you have Explorer API credentials and want the enterprise Esplora hosts
 
 ## Available Providers
 
@@ -132,6 +136,6 @@ interface IEvaluator {
 
 ## Related Resources
 
-- [Transaction Builder](/transaction/basics) - Build transactions using provider data
-- [Wallets](/wallets) - Connect wallets and sign transactions
+- [Transaction Builder](/apis/txbuilder/basics) - Build transactions using provider data
+- [Wallets](/apis/wallets) - Connect wallets and sign transactions
 - [Smart Contracts](/smart-contracts) - Deploy and interact with Plutus scripts

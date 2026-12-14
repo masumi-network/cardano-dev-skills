@@ -1,36 +1,18 @@
 ---
 title: "Maestro Provider"
-description: "Connect to Cardano using Maestro's enterprise-grade blockchain infrastructure"
+description: "Use MaestroProvider from @meshsdk/core to fetch Cardano UTxOs, assets and protocol parameters, evaluate scripts and submit transactions through Maestro."
 ---
 
 import Link from "fumadocs-core/link";
 
-## Overview
+`MaestroProvider` connects Mesh to the <Link href="https://www.gomaestro.org/">Maestro</Link> Cardano API with a network name and an API key. It ships in `@meshsdk/core` (re-exported from `@meshsdk/provider`) and implements the fetcher, submitter, evaluator and listener interfaces, so you can pass it anywhere Mesh asks for a provider.
 
-<Link href="https://www.gomaestro.org/">Maestro</Link> provides enterprise-grade blockchain infrastructure for Cardano, Bitcoin, and Dogecoin. It offers advanced UTxO indexing, transaction monitoring, and smart contract APIs.
+**When to use Maestro:**
+- You already have a Maestro API key, or want a hosted API instead of running your own node
+- You want transaction submission through Maestro's transaction manager, with an optional turbo submit endpoint
+- You need script evaluation and UTxO queries from the same hosted service
 
-**Key features:**
-- Enterprise-grade onchain data access
-- Transaction monitoring with submission retries and rollback notifications
-- Turbo transaction submission for accelerated finality
-- High-fidelity smart contract data feeds
-- Fully managed smart contract APIs
-
-**Use Maestro when you need:**
-- Production-ready infrastructure for DeFi applications
-- Faster transaction finality with turbo submit
-- Real-time transaction monitoring and notifications
-- Enterprise support and SLAs
-
-## Quick Start
-
-Install the MeshJS package:
-
-```bash
-npm install @meshsdk/core
-```
-
-Initialize the provider:
+## How do I connect to Maestro?
 
 ```tsx
 import { MaestroProvider } from "@meshsdk/core";
@@ -39,522 +21,174 @@ const provider = new MaestroProvider({
   network: "Preprod",
   apiKey: "<YOUR_API_KEY>",
 });
-```
 
-Fetch blockchain data:
-
-```tsx
-// Fetch UTxOs from an address
+// Fetch UTxOs for an address
 const utxos = await provider.fetchAddressUTxOs(
   "addr_test1qpvx0sacufuypa2k4sngk7q40zc5c4npl337uusdh64kv0uafhxhu32dys6pvn6wlw8dav6cmp4pmtv7cc3yel9uu0nq93swx9"
 );
-
-// Submit a transaction
-const txHash = await provider.submitTx(signedTx);
 ```
 
-Get your API key from <Link href="https://docs.gomaestro.org/">Maestro Documentation</Link>.
+Create an API key for the network you target in your Maestro account. See the <Link href="https://docs.gomaestro.org/">Maestro documentation</Link> for plans and key management.
 
-## Configuration Options
+## What options does MaestroProvider take?
 
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `network` | `"Mainnet" \| "Preprod" \| "Preview"` | Yes | The Cardano network to connect to |
-| `apiKey` | `string` | Yes | Your Maestro API key |
-| `turboSubmit` | `boolean` | No | Enable turbo transaction submission (default: false) |
+| Option | Type | Required | Description |
+|--------|------|----------|-------------|
+| `network` | `"Mainnet" \| "Preprod" \| "Preview"` | Yes | Network to query. Requests go to `https://<network>.gomaestro-api.org/v1` |
+| `apiKey` | `string` | Yes | Your Maestro API key, sent as the `api-key` header |
+| `turboSubmit` | `boolean` | No | Submit through `txmanager/turbosubmit` instead of `txmanager`. Defaults to `false` |
 
-### Turbo Submit
-
-Turbo submit accelerates transaction finality by using Maestro's optimized submission infrastructure. This is a paid feature - read more at <Link href="https://docs.gomaestro.org">Maestro Documentation</Link>.
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Mainnet",
-  apiKey: "<YOUR_API_KEY>",
-  turboSubmit: true,
-});
-```
+The API key belongs to one network. A Preprod key does not work against Mainnet.
 
 ## API Reference
 
-### get
-
-Fetch data from any Maestro API endpoint.
-
-```tsx
-await provider.get(endpoint: string): Promise<any>
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `endpoint` | `string` | Yes | The API endpoint path |
-
-**Example:**
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
-const transactions = await provider.get(
-  "/addresses/addr_test1qpvx0sacufuypa2k4sngk7q40zc5c4npl337uusdh64kv0uafhxhu32dys6pvn6wlw8dav6cmp4pmtv7cc3yel9uu0nq93swx9/transactions"
-);
-```
-
----
-
 ### fetchAccountInfo
 
-Retrieve information about a stake account.
+Retrieve staking information for a stake address.
 
 ```tsx
-await provider.fetchAccountInfo(address: string): Promise<AccountInfo>
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `address` | `string` | Yes | The stake address (bech32 format) |
-
-**Returns:** `AccountInfo` object containing balance, rewards, and delegation status.
-
-**Example:**
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
 const accountInfo = await provider.fetchAccountInfo(
   "stake_test1uzw5mnt7g4xjgdqkfa80hrk7kdvds6sa4k0vvgjvlj7w8eskffj2n"
 );
-
-console.log(accountInfo.balance);
-console.log(accountInfo.rewards);
 ```
 
 ---
 
 ### fetchAddressAssets
 
-Fetch all assets held by an address.
+Retrieve the native assets held at an address, as a map of asset unit to quantity.
 
 ```tsx
-await provider.fetchAddressAssets(address: string): Promise<Asset[]>
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `address` | `string` | Yes | The wallet address (bech32 format) |
-
-**Returns:** Array of `Asset` objects with `unit` and `quantity`.
-
-**Example:**
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
 const assets = await provider.fetchAddressAssets(
   "addr_test1qpvx0sacufuypa2k4sngk7q40zc5c4npl337uusdh64kv0uafhxhu32dys6pvn6wlw8dav6cmp4pmtv7cc3yel9uu0nq93swx9"
 );
-
-assets.forEach((asset) => {
-  console.log(`${asset.unit}: ${asset.quantity}`);
-});
 ```
 
 ---
 
 ### fetchAddressUTxOs
 
-Fetch UTxOs controlled by an address, optionally filtered by asset.
+Retrieve all UTxOs controlled by an address. Optionally filter by a specific asset.
 
 ```tsx
-await provider.fetchAddressUTxOs(address: string, asset?: string): Promise<UTxO[]>
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `address` | `string` | Yes | The wallet address (bech32 format) |
-| `asset` | `string` | No | Filter by asset unit (policy ID + asset name hex) |
-
-**Returns:** Array of `UTxO` objects.
-
-**Example:**
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
-// Fetch all UTxOs
+// All UTxOs
 const utxos = await provider.fetchAddressUTxOs(
   "addr_test1qpvx0sacufuypa2k4sngk7q40zc5c4npl337uusdh64kv0uafhxhu32dys6pvn6wlw8dav6cmp4pmtv7cc3yel9uu0nq93swx9"
 );
 
-// Fetch UTxOs containing a specific asset
+// UTxOs containing a specific asset
 const filteredUtxos = await provider.fetchAddressUTxOs(
   "addr_test1qpvx0sacufuypa2k4sngk7q40zc5c4npl337uusdh64kv0uafhxhu32dys6pvn6wlw8dav6cmp4pmtv7cc3yel9uu0nq93swx9",
   "d9312da562da182b02322fd8acb536f37eb9d29fba7c49dc172555274d657368546f6b656e"
 );
 ```
 
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `address` | `string` | Yes | Bech32 address to query |
+| `asset` | `string` | No | Asset unit (policy ID + asset name hex) to filter by |
+
 ---
 
 ### fetchAssetAddresses
 
-Fetch all addresses holding a specific asset.
+Find all addresses holding a specific asset.
 
 ```tsx
-await provider.fetchAssetAddresses(asset: string): Promise<AssetAddress[]>
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `asset` | `string` | Yes | The asset unit (policy ID + asset name hex) |
-
-**Returns:** Array of addresses and quantities.
-
-**Example:**
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
-const holders = await provider.fetchAssetAddresses(
+const addresses = await provider.fetchAssetAddresses(
   "d9312da562da182b02322fd8acb536f37eb9d29fba7c49dc172555274d657368546f6b656e"
 );
-
-holders.forEach((holder) => {
-  console.log(`${holder.address}: ${holder.quantity}`);
-});
 ```
 
 ---
 
 ### fetchAssetMetadata
 
-Fetch metadata for an asset.
+Retrieve on-chain metadata for a specific asset.
 
 ```tsx
-await provider.fetchAssetMetadata(asset: string): Promise<AssetMetadata>
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `asset` | `string` | Yes | The asset unit (policy ID + asset name hex) |
-
-**Returns:** `AssetMetadata` object with name, image, and other metadata fields.
-
-**Example:**
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
 const metadata = await provider.fetchAssetMetadata(
   "d9312da562da182b02322fd8acb536f37eb9d29fba7c49dc172555274d657368546f6b656e"
 );
-
-console.log(metadata.name);
-console.log(metadata.image);
 ```
 
 ---
 
 ### fetchBlockInfo
 
-Fetch information about a block.
+Retrieve information about a specific block by its hash.
 
 ```tsx
-await provider.fetchBlockInfo(hash: string): Promise<BlockInfo>
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `hash` | `string` | Yes | The block hash |
-
-**Returns:** `BlockInfo` object with block details.
-
-**Example:**
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
 const blockInfo = await provider.fetchBlockInfo(
   "79f60880b097ec7dabb81f75f0b52fedf5e922d4f779a11c0c432dcf22c56089"
 );
-
-console.log(blockInfo.slot);
-console.log(blockInfo.time);
 ```
 
 ---
 
 ### fetchCollectionAssets
 
-Fetch all assets in an NFT collection by policy ID.
+Retrieve assets minted under a policy ID. Pass the returned `next` cursor to get the following page.
 
 ```tsx
-await provider.fetchCollectionAssets(policyId: string, cursor?: number): Promise<{ assets: Asset[]; next: number | null }>
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `policyId` | `string` | Yes | The policy ID of the collection |
-| `cursor` | `number` | No | Pagination cursor (default: 1) |
-
-**Returns:** Object with `assets` array and `next` cursor for pagination.
-
-**Example:**
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
-// Fetch first page
-const result = await provider.fetchCollectionAssets(
+const { assets, next } = await provider.fetchCollectionAssets(
   "d9312da562da182b02322fd8acb536f37eb9d29fba7c49dc17255527"
 );
-
-console.log(result.assets);
-
-// Fetch next page if available
-if (result.next) {
-  const nextPage = await provider.fetchCollectionAssets(
-    "d9312da562da182b02322fd8acb536f37eb9d29fba7c49dc17255527",
-    result.next
-  );
-}
-```
-
----
-
-### fetchHandleAddress
-
-Resolve an ADA Handle to its associated address.
-
-```tsx
-await provider.fetchHandleAddress(handle: string): Promise<string>
 ```
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `handle` | `string` | Yes | The ADA Handle (without $) |
+| `policyId` | `string` | Yes | Policy ID of the collection |
+| `cursor` | `string` | No | Cursor returned as `next` by the previous call |
 
-**Returns:** The resolved Cardano address.
+---
 
-**Example:**
+### fetchHandleAddress and fetchHandle
+
+Resolve an ADA Handle to its address, or fetch the handle's metadata. Maestro supports handles on **Mainnet only**; on Preprod and Preview both methods throw.
 
 ```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Mainnet",
-  apiKey: "<YOUR_API_KEY>",
-});
-
 const address = await provider.fetchHandleAddress("meshsdk");
-console.log(address);
-```
-
----
-
-### fetchHandle
-
-Fetch CIP-68 handle metadata.
-
-```tsx
-await provider.fetchHandle(handle: string): Promise<HandleMetadata>
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `handle` | `string` | Yes | The ADA Handle (without $) |
-
-**Returns:** Handle metadata including CIP-68 fields.
-
-**Example:**
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Mainnet",
-  apiKey: "<YOUR_API_KEY>",
-});
-
 const handleData = await provider.fetchHandle("meshsdk");
-console.log(handleData);
 ```
 
 ---
 
 ### fetchProtocolParameters
 
-Fetch the current protocol parameters.
+Retrieve the protocol parameters of the latest epoch. Maestro does not return parameters for a past epoch: passing an `epoch` argument throws.
 
 ```tsx
-await provider.fetchProtocolParameters(epoch?: number): Promise<Protocol>
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `epoch` | `number` | No | Specific epoch (default: current epoch) |
-
-**Returns:** `Protocol` object with all protocol parameters.
-
-**Example:**
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
 const params = await provider.fetchProtocolParameters();
-
-console.log(params.minFeeA);
-console.log(params.minFeeB);
-console.log(params.maxTxSize);
 ```
 
 ---
 
 ### fetchTxInfo
 
-Fetch information about a confirmed transaction.
+Retrieve details of a confirmed transaction.
 
 ```tsx
-await provider.fetchTxInfo(hash: string): Promise<TransactionInfo>
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `hash` | `string` | Yes | The transaction hash |
-
-**Returns:** `TransactionInfo` object with transaction details.
-
-**Example:**
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
 const txInfo = await provider.fetchTxInfo(
   "f4ec9833a3bf95403d395f699bc564938f3419537e7fb5084425d3838a4b6159"
 );
-
-console.log(txInfo.block);
-console.log(txInfo.fees);
 ```
 
 ---
 
 ### fetchUTxOs
 
-Fetch UTxOs by transaction hash.
+Retrieve the outputs of a transaction, optionally filtering by output index.
 
 ```tsx
-await provider.fetchUTxOs(hash: string, index?: number): Promise<UTxO[]>
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `hash` | `string` | Yes | The transaction hash |
-| `index` | `number` | No | Specific output index |
-
-**Returns:** Array of `UTxO` objects.
-
-**Example:**
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
-// Fetch all UTxOs from a transaction
+// All outputs
 const utxos = await provider.fetchUTxOs(
   "dfd2a2616e6154a092807b1ceebb9ddcadc0f22cf5c8e0e6b0757815083ccb70"
 );
 
-// Fetch specific output
-const specificUtxo = await provider.fetchUTxOs(
+// Specific output
+const singleUtxo = await provider.fetchUTxOs(
   "dfd2a2616e6154a092807b1ceebb9ddcadc0f22cf5c8e0e6b0757815083ccb70",
-  0
-);
-```
-
----
-
-### fetchGovernanceProposal
-
-Fetch information about a governance proposal.
-
-```tsx
-await provider.fetchGovernanceProposal(txHash: string, certIndex: number): Promise<ProposalInfo>
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `txHash` | `string` | Yes | The proposal transaction hash |
-| `certIndex` | `number` | Yes | The certificate index |
-
-**Returns:** `ProposalInfo` object with proposal details.
-
-**Example:**
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
-const proposal = await provider.fetchGovernanceProposal(
-  "372d688faa77e146798b581b322c0f2981a9023764736ade5d12e0e4e796af8c",
   0
 );
 ```
@@ -563,231 +197,89 @@ const proposal = await provider.fetchGovernanceProposal(
 
 ### evaluateTx
 
-Evaluate a transaction to determine script execution costs.
+Evaluate execution units for a transaction containing Plutus scripts.
 
 ```tsx
-await provider.evaluateTx(tx: string): Promise<Omit<Action, "data">[]>
+import { MaestroProvider, TxBuilder } from "@meshsdk/core";
+
+const provider = new MaestroProvider({ network: "Preprod", apiKey: "<YOUR_API_KEY>" });
+const builder = new TxBuilder({ network: "preprod", provider });
+
+const built = await builder.build(
+  [
+    // ... your parts, such as spend.plutus(...)
+  ],
+  { payer: wallet },
+);
+
+const evaluation = await provider.evaluateTx(built.tx);
 ```
 
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `tx` | `string` | Yes | The unsigned transaction CBOR hex |
-
-**Returns:** Array of execution cost estimates for each script.
-
-**Example:**
-
-```tsx
-import { MaestroProvider, MeshTxBuilder } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
-const txBuilder = new MeshTxBuilder({ fetcher: provider });
-
-// Build a transaction that interacts with a smart contract
-const unsignedTx = await txBuilder
-  // ... transaction building code
-  .complete();
-
-// Evaluate to get execution costs
-const evaluation = await provider.evaluateTx(unsignedTx);
-
-console.log(evaluation);
-// [
-//   {
-//     index: 0,
-//     tag: "SPEND",
-//     budget: {
-//       mem: 1700,
-//       steps: 368100
-//     }
-//   }
-// ]
-```
-
-Use the evaluation results to set precise redeemer budgets:
-
-```tsx
-const redeemer = {
-  data: { alternative: 0, fields: [...] },
-  budget: {
-    mem: evaluation[0].budget.mem,
-    steps: evaluation[0].budget.steps,
-  },
-};
-```
+The result is a list of redeemer budgets with `index`, `tag` and `budget: { mem, steps }`, the same shape every Mesh evaluator returns.
 
 ---
 
 ### submitTx
 
-Submit a signed transaction to the network.
+Submit a signed transaction to the network. Returns the transaction hash.
 
 ```tsx
-await provider.submitTx(tx: string): Promise<string>
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `tx` | `string` | Yes | The signed transaction CBOR hex |
-
-**Returns:** The transaction hash.
-
-**Example:**
-
-```tsx
-import { MaestroProvider } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
 const txHash = await provider.submitTx(signedTx);
-console.log(`Transaction submitted: ${txHash}`);
 ```
 
 ---
 
 ### onTxConfirmed
 
-Listen for transaction confirmation.
+Poll every 5 seconds until the transaction is in a block with at least one confirmation, then call `callback`. `limit` (default `100`) caps the number of failed lookups.
 
 ```tsx
-provider.onTxConfirmed(txHash: string, callback: () => void, limit?: number): void
-```
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `txHash` | `string` | Yes | The transaction hash to monitor |
-| `callback` | `() => void` | Yes | Function called when confirmed |
-| `limit` | `number` | No | Maximum confirmation checks |
-
-**Example:**
-
-```tsx
-import { MaestroProvider, MeshTxBuilder } from "@meshsdk/core";
-
-const provider = new MaestroProvider({
-  network: "Preprod",
-  apiKey: "<YOUR_API_KEY>",
-});
-
-const txBuilder = new MeshTxBuilder({ fetcher: provider });
-
-const unsignedTx = await txBuilder
-  .txOut("addr_test1vpvx0sacufuypa2k4sngk7q40zc5c4npl337uusdh64kv0c7e4cxr", [
-    { unit: "lovelace", quantity: "5000000" },
-  ])
-  .changeAddress(changeAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-
-const signedTx = await wallet.signTx(unsignedTx);
-const txHash = await provider.submitTx(signedTx);
-
 provider.onTxConfirmed(txHash, () => {
   console.log("Transaction confirmed!");
 });
 ```
 
-## Complete Example
+---
+
+### get and post
+
+Make custom requests to any Maestro endpoint, relative to `https://<network>.gomaestro-api.org/v1`.
 
 ```tsx
-import { MaestroProvider, MeshTxBuilder } from "@meshsdk/core";
-import { MeshCardanoHeadlessWallet, AddressType } from "@meshsdk/wallet";
-
-async function sendAda() {
-  // Initialize provider with turbo submit
-  const provider = new MaestroProvider({
-    network: "Preprod",
-    apiKey: "<YOUR_API_KEY>",
-    turboSubmit: true,
-  });
-
-  // Initialize wallet
-  const wallet = await MeshCardanoHeadlessWallet.fromMnemonic({
-    networkId: 0,
-    walletAddressType: AddressType.Base,
-    fetcher: provider,
-    submitter: provider,
-    mnemonic: ["your", "mnemonic", "phrase", "..."],
-  });
-
-  // Get wallet data
-  const utxos = await wallet.getUtxosMesh();
-  const changeAddress = await wallet.getChangeAddressBech32();
-
-  // Build transaction
-  const txBuilder = new MeshTxBuilder({ fetcher: provider });
-
-  const unsignedTx = await txBuilder
-    .txOut("addr_test1qpvx0sacufuypa2k4sngk7q40zc5c4npl337uusdh64kv0uafhxhu32dys6pvn6wlw8dav6cmp4pmtv7cc3yel9uu0nq93swx9", [
-      { unit: "lovelace", quantity: "5000000" },
-    ])
-    .changeAddress(changeAddress)
-    .selectUtxosFrom(utxos)
-    .complete();
-
-  // Sign and submit
-  const signedTx = await wallet.signTx(unsignedTx, false);
-  const txHash = await provider.submitTx(signedTx);
-
-  console.log(`Transaction submitted: ${txHash}`);
-
-  // Wait for confirmation
-  provider.onTxConfirmed(txHash, () => {
-    console.log("Transaction confirmed!");
-  });
-}
+const data = await provider.get("transactions/f4ec9833a3bf95403d395f699bc564938f3419537e7fb5084425d3838a4b6159");
 ```
+
+## Which methods does Maestro not support?
+
+These methods exist on `MaestroProvider` but throw `Method not implemented` in `@meshsdk/provider@1.9.0-beta.101`, the version `@meshsdk/core@2.0.0` depends on:
+
+- `fetchAddressTxs`
+- `fetchGovernanceProposal`
+
+Use [Blockfrost](/providers/blockfrost) or [Koios](/providers/koios) for these queries.
+
+## Complete Example
+
+To build, sign and submit a transaction, pass the provider to a wallet and to `TxBuilder`. See [Headless wallet](/apis/wallets/meshwallet) for a wallet created with a `MaestroProvider`, and [Transaction basics](/apis/txbuilder/basics) for building the transaction.
 
 ## Troubleshooting
 
-### API Key Issues
+### 401 or 403 error
+The API key is missing, invalid, or belongs to a different network. Check that `network` matches the network of the key.
 
-**Problem:** Requests return 401 Unauthorized.
+### "Does not support fetching addresses by handle on non-mainnet networks."
+`fetchHandle` and `fetchHandleAddress` only work with `network: "Mainnet"`.
 
-**Solution:** Verify your API key is valid and has not expired. Get a new key from <Link href="https://docs.gomaestro.org/">Maestro Dashboard</Link>.
-
-### Rate Limiting
-
-**Problem:** Requests fail with 429 Too Many Requests.
-
-**Solution:** Maestro has rate limits based on your plan. Implement retry logic with exponential backoff, or upgrade your plan for higher limits.
-
-### Turbo Submit Not Working
-
-**Problem:** Transactions still take normal time despite `turboSubmit: true`.
-
-**Solution:** Turbo submit is a paid feature. Ensure your Maestro plan includes turbo submit access.
-
-### Network Configuration
-
-**Problem:** Addresses or transactions not found.
-
-**Solution:** Ensure the `network` parameter matches your addresses. Use "Mainnet" for `addr1` addresses and "Preprod" or "Preview" for `addr_test1` addresses.
-
-### Script Evaluation Failures
-
-**Problem:** `evaluateTx` returns errors.
-
-**Solution:** Ensure all required UTxOs are available and the transaction is well-formed. The transaction must include script inputs for evaluation.
+### "Maestro only supports fetching Protocol parameters of the latest completed epoch."
+Call `fetchProtocolParameters()` without an epoch.
 
 ## References
 
-- [Maestro API Documentation](https://docs.gomaestro.org/) - Official Maestro API reference, tutorials, and quickstart guides
-- [Maestro Platform](https://www.gomaestro.org/) - Enterprise-grade blockchain infrastructure for Cardano
+- [Maestro documentation](https://docs.gomaestro.org/) - Maestro API reference and account setup
 - [Cardano Developer Portal](https://developers.cardano.org) - Official Cardano development resources
-- [Cardano eUTXO Model](https://docs.cardano.org/about-cardano/learn/eutxo-explainer/) - Understanding the transaction model for smart contract evaluation
 
-## Related Links
+## Related
 
-- <Link href="https://www.gomaestro.org/">Maestro Website</Link>
-- <Link href="https://docs.gomaestro.org/">Maestro Documentation</Link>
-- <Link href="https://docs.gomaestro.org/getting-started">Get API Key</Link>
-- <Link href="/apis/txbuilder/basics">Transaction Builder</Link>
-- <Link href="/smart-contracts">Smart Contracts</Link>
+- <Link href="/providers">All Providers</Link> - Compare Maestro with other providers
+- <Link href="/apis/txbuilder/basics">Transaction Builder</Link> - Build transactions using provider data
+- <Link href="/guides/testnet-setup">Testnet setup</Link> - Get test ADA and keys for Preprod and Preview

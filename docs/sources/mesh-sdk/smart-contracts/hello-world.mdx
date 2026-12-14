@@ -19,27 +19,24 @@ The Hello World contract is an introductory smart contract that demonstrates ass
 ### Install the Package
 
 ```bash
-npm install @meshsdk/contract @meshsdk/core
+npm install @meshsdk/contract @meshsdk/core @meshsdk/wallet
 ```
 
 ### Initialize the Contract
 
 ```typescript
 import { MeshHelloWorldContract } from "@meshsdk/contract";
-import { BlockfrostProvider, MeshTxBuilder } from "@meshsdk/core";
+import { BlockfrostProvider, TxBuilder } from "@meshsdk/core";
 
-const provider = new BlockfrostProvider("<Your-API-Key>");
+const provider = new BlockfrostProvider(
+  "https://<YOUR_DEMETER_API_KEY>.cardano-preprod.blockfrost-m1.dmtr.host/api/v0",
+);
 
-const meshTxBuilder = new MeshTxBuilder({
-  fetcher: provider,
-  submitter: provider,
-});
+const builder = new TxBuilder({ network: "preprod", provider });
 
 const contract = new MeshHelloWorldContract({
-  mesh: meshTxBuilder,
-  fetcher: provider,
+  builder,
   wallet: wallet,
-  networkId: 0,
 });
 ```
 
@@ -108,21 +105,18 @@ contract.lockAsset(assets: Asset[]): Promise<string>
 
 ```typescript
 import { MeshHelloWorldContract } from "@meshsdk/contract";
-import { BlockfrostProvider, MeshTxBuilder, Asset } from "@meshsdk/core";
+import { BlockfrostProvider, TxBuilder, Asset } from "@meshsdk/core";
 
 // Initialize provider and contract
-const provider = new BlockfrostProvider("<Your-API-Key>");
+const provider = new BlockfrostProvider(
+  "https://<YOUR_DEMETER_API_KEY>.cardano-preprod.blockfrost-m1.dmtr.host/api/v0",
+);
 
-const meshTxBuilder = new MeshTxBuilder({
-  fetcher: provider,
-  submitter: provider,
-});
+const builder = new TxBuilder({ network: "preprod", provider });
 
 const contract = new MeshHelloWorldContract({
-  mesh: meshTxBuilder,
-  fetcher: provider,
+  builder,
   wallet: wallet,
-  networkId: 0,
 });
 
 // Define assets to lock
@@ -168,21 +162,18 @@ contract.unlockAsset(utxo: UTxO, message: string): Promise<string>
 
 ```typescript
 import { MeshHelloWorldContract } from "@meshsdk/contract";
-import { BlockfrostProvider, MeshTxBuilder } from "@meshsdk/core";
+import { BlockfrostProvider, TxBuilder } from "@meshsdk/core";
 
 // Initialize provider and contract
-const provider = new BlockfrostProvider("<Your-API-Key>");
+const provider = new BlockfrostProvider(
+  "https://<YOUR_DEMETER_API_KEY>.cardano-preprod.blockfrost-m1.dmtr.host/api/v0",
+);
 
-const meshTxBuilder = new MeshTxBuilder({
-  fetcher: provider,
-  submitter: provider,
-});
+const builder = new TxBuilder({ network: "preprod", provider });
 
 const contract = new MeshHelloWorldContract({
-  mesh: meshTxBuilder,
-  fetcher: provider,
+  builder,
   wallet: wallet,
-  networkId: 0,
 });
 
 // Get the UTxO from the lock transaction
@@ -206,27 +197,24 @@ console.log("Assets unlocked. Transaction hash:", txHash);
 
 ```typescript
 import { MeshHelloWorldContract } from "@meshsdk/contract";
-import { BlockfrostProvider, MeshTxBuilder, Asset } from "@meshsdk/core";
-import { MeshCardanoBrowserWallet } from "@meshsdk/wallet";
+import { BlockfrostProvider, TxBuilder, Asset } from "@meshsdk/core";
+import { BrowserWallet } from "@meshsdk/wallet";
 
 async function helloWorldDemo() {
   // Connect wallet
-  const wallet = await MeshCardanoBrowserWallet.enable("eternl");
+  const wallet = await BrowserWallet.enable("eternl");
 
   // Initialize provider
-  const provider = new BlockfrostProvider("<Your-API-Key>");
+  const provider = new BlockfrostProvider(
+    "https://<YOUR_DEMETER_API_KEY>.cardano-preprod.blockfrost-m1.dmtr.host/api/v0",
+  );
 
-  const meshTxBuilder = new MeshTxBuilder({
-    fetcher: provider,
-    submitter: provider,
-  });
+  const builder = new TxBuilder({ network: "preprod", provider });
 
   // Initialize contract
   const contract = new MeshHelloWorldContract({
-    mesh: meshTxBuilder,
-    fetcher: provider,
+    builder,
     wallet: wallet,
-    networkId: 0,
   });
 
   // Step 1: Lock assets
@@ -280,6 +268,6 @@ helloWorldDemo().catch(console.error);
 ## Related Links
 
 - [Source Code on GitHub](https://github.com/MeshJS/mesh/tree/main/packages/mesh-contract/src/hello-world)
-- [MeshTxBuilder Documentation](/apis/transaction)
-- [Wallet Integration Guide](/wallets)
+- [TxBuilder Documentation](/apis/txbuilder)
+- [Wallet Integration Guide](/apis/wallets)
 - [Blockfrost Provider Setup](/providers)

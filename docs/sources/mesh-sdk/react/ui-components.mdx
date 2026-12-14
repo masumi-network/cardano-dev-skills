@@ -133,7 +133,9 @@ Integrate [Mesh Web3 Services](https://utxos.dev/) for enhanced features like tr
 import { CardanoWallet } from "@meshsdk/react";
 import { BlockfrostProvider } from "@meshsdk/core";
 
-const provider = new BlockfrostProvider("<YOUR_BLOCKFROST_API_KEY>");
+const provider = new BlockfrostProvider(
+  "https://<YOUR_DEMETER_API_KEY>.cardano-preprod.blockfrost-m1.dmtr.host/api/v0",
+);
 
 export default function Page() {
   return (
@@ -180,7 +182,9 @@ Enable temporary wallets for development and testing. The private keys are gener
 import { CardanoWallet } from "@meshsdk/react";
 import { BlockfrostProvider } from "@meshsdk/core";
 
-const provider = new BlockfrostProvider("<YOUR_BLOCKFROST_API_KEY>");
+const provider = new BlockfrostProvider(
+  "https://<YOUR_DEMETER_API_KEY>.cardano-preprod.blockfrost-m1.dmtr.host/api/v0",
+);
 
 export default function Page() {
   return (
@@ -217,7 +221,9 @@ export default function Page() {
 import { CardanoWallet } from "@meshsdk/react";
 import { BlockfrostProvider } from "@meshsdk/core";
 
-const provider = new BlockfrostProvider("<YOUR_BLOCKFROST_API_KEY>");
+const provider = new BlockfrostProvider(
+  "https://<YOUR_DEMETER_API_KEY>.cardano-preprod.blockfrost-m1.dmtr.host/api/v0",
+);
 
 export default function Page() {
   const handleConnected = () => {
@@ -250,7 +256,7 @@ export default function Page() {
 
 ### Building a Custom Wallet Component
 
-For advanced customization beyond what `CardanoWallet` provides, build your own component using the [wallet hooks](/docs/react/wallet-hooks):
+For advanced customization beyond what `CardanoWallet` provides, build your own component using the [wallet hooks](/react/wallet-hooks):
 
 ```tsx
 import { useWallet, useWalletList } from "@meshsdk/react";
@@ -428,7 +434,7 @@ import "@meshsdk/react/styles.css";
 
 **Problem:** Components throw an error about missing context.
 
-**Solution:** Wrap your app with `MeshProvider`:
+**Solution:** Wrap your app with `MeshProvider`. In the Next.js App Router, render it from a `"use client"` providers file, as shown in [Getting Started](/react/getting-started#step-2-add-the-meshprovider). In the Pages Router:
 
 ```tsx
 import { MeshProvider } from "@meshsdk/react";
@@ -455,7 +461,7 @@ export default function App({ Component, pageProps }) {
 
 **Problem:** The component dark mode doesn't match your app's theme.
 
-**Solution:** Build a custom component using the [wallet hooks](/docs/react/wallet-hooks) for full control over styling:
+**Solution:** Build a custom component using the [wallet hooks](/react/wallet-hooks) for full control over styling:
 
 ```tsx
 import { useWallet, useWalletList } from "@meshsdk/react";
@@ -496,7 +502,7 @@ export default function Page() {
 
 ## Related Links
 
-- [Getting Started](/docs/react/getting-started) - Installation and setup
-- [Wallet Hooks](/docs/react/wallet-hooks) - React hooks for wallet data
+- [Getting Started](/react/getting-started) - Installation and setup
+- [Wallet Hooks](/react/wallet-hooks) - React hooks for wallet data
 - [Browser Wallet API](/apis/wallets/browserwallet) - Full CIP-30 interface
 - [GitHub Source](https://github.com/MeshJS/mesh/tree/main/packages/mesh-react) - Component source code
