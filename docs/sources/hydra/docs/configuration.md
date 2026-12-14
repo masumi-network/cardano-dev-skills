@@ -27,6 +27,7 @@ A few things to keep in mind:
 - **Relative paths are resolved relative to the config file's directory**, not the current working directory. For example, if `alice.yaml` lives in `/etc/hydra/` and sets `hydra-signing-key: alice.sk`, the node will look for `/etc/hydra/alice.sk` regardless of where you run `hydra-node` from.
 - **Scalar fields**: CLI flags override YAML values. There is one known limitation: if you pass a CLI flag whose value happens to equal the compiled-in default (e.g. `--api-port 4001` when 4001 is the default), the YAML value wins silently. The node logs a warning when this happens, so watch for it on startup.
 - **List fields** (`peers`, `hydra-verification-keys`, `cardano-verification-keys`): CLI and YAML values are **unioned**, not overridden. There is no way to "clear" the YAML list from the CLI — if you need full CLI control over a list, omit it from the config file.
+- **Chain backend**: the node uses the backend from `chain.backend` in the file unless the command line passes a backend flag (`--node-socket`, `--testnet-magic`, `--mainnet`, `--blockfrost` or `--blockfrost-url`), even one whose value equals the default. A flag for the other backend replaces the file's backend, and that backend's other options take their defaults. A flag for the same backend replaces only its own value.
 
 #### Peer list with co-located keys
 
@@ -48,6 +49,7 @@ node-id: "1"
 listen: "127.0.0.1:5001"
 advertise: "127.0.0.1:5001"
 api-port: 4001
+monitoring-host: "127.0.0.1"
 monitoring-port: 6001
 hydra-signing-key: "alice.sk"
 peers:
@@ -71,16 +73,17 @@ chain:
   deposit-activation: 3600
   backend:
     mode: direct
+    testnet-magic: 2
     node-socket: "node.socket"
 ```
 
 The self entry (`127.0.0.1:5001` here) carries keys like every other peer — those keys are simply ignored for the self entry, which lets you copy the same `peers:` block into `bob.yaml` and `carol.yaml` and only change the top-level fields.
 
-`bob.yaml` and `carol.yaml` follow the same structure — change `node-id`, `listen`/`advertise`, `api-port`, `monitoring-port`, `hydra-signing-key`, `persistence-dir`, and `cardano-signing-key`.
+`bob.yaml` and `carol.yaml` follow the same structure — change `node-id`, `listen`/`advertise`, `api-port`, `monitoring-host`/`monitoring-port`, `hydra-signing-key`, `persistence-dir`, and `cardano-signing-key`.
 
 #### Mirror nodes
 
-A **mirror node** observes the head without holding signing keys. To set one up, add the mirror's address to every participant's peer list **without** any verification keys:
+A **mirror node** runs another instance of an existing party using the same signing keys. It adds an etcd peer, not another Hydra party. Add its address to the other nodes' peer lists **without** repeating that party's verification keys:
 
 ```yaml
 # in alice.yaml, bob.yaml, carol.yaml
@@ -105,6 +108,7 @@ node-id: "1-mirror"
 listen: "127.0.0.1:5004"
 advertise: "127.0.0.1:5004"
 api-port: 4004
+monitoring-host: "127.0.0.1"
 monitoring-port: 6004
 hydra-signing-key: "alice.sk"          # same Hydra key as the primary alice node
 peers:
@@ -118,19 +122,22 @@ peers:
   - address: "127.0.0.1:5004"          # self — filtered out automatically
     hydra-verification-key: "alice.vk"
     cardano-verification-key: "alice.cardano.vk"
+ledger-protocol-parameters: "protocol-parameters.json"
 persistence-dir: "persistence/alice-mirror"
 chain:
   mode: cardano
+  network: preview
   cardano-signing-key: "alice.cardano.sk"
   contestation-period: 43200
   deposit-period: 3600
   deposit-activation: 3600
   backend:
     mode: direct
+    testnet-magic: 2
     node-socket: "node.socket"
 ```
 
-Run both nodes side by side:
+Run each node in a separate terminal:
 
 ```shell
 hydra-node --config alice.yaml
@@ -188,6 +195,14 @@ The contestation period is used to set the **contestation deadline**. That is, a
 :::important Consistent contestation period
 
 Being a protocol parameter, all participants in a head must configure the same `--contestation-period` value. Otherwise, the `Init` transaction will be ignored, preventing any participant from stalling or causing a denial-of-service (DoS) attack by setting an unreasonably large contestation period.
+
+:::
+
+:::important Positive periods
+
+A non-positive contestation period is rejected when the `hydra-node` starts, whether it comes from `--contestation-period` or from a configuration file. Note that `--contestation-period` rounds a fractional value up to the next whole second (`60.5s` becomes `61s`), while a configuration file accepts whole seconds only, so prefer whole seconds everywhere, since all participants must end up with the same value.
+
+On-chain the field is unconstrained: the head minting policy checks neither its sign nor its precision, so an `Init` transaction can carry a zero, negative or fractional contestation period. A `hydra-node` and a `hydra-chain-observer` ignore any `Init` whose contestation period is not a positive whole number of seconds. Rejecting rather than rounding is deliberate: a rounded value would match a participant's configuration, so the head would be joined, and could then never be closed, because the closing transaction writes the rounded value back and the head validator requires it to equal what the opening datum held. The deposit period below is treated the same way, except that zero is allowed for it.
 
 :::
 
@@ -258,16 +273,18 @@ The API server notifies clients whenever the node falls out of sync or returns t
 If the default behavior (half the contestation period) does not fit your use case, you can explicitly configure the unsynced period using the `--unsynced-period` option:
 
 ```
-hydra-node --unsynced-period 3600
+hydra-node --unsynced-period 3600s
 ```
 
-This sets the period (in seconds) after which the node considers itself out of sync with the chain. For example, with `--unsynced-period 3600`, if no new block is observed for 1 hour, the node will transition to the "catching up" state.
+This sets the period (in seconds) after which the node considers itself out of sync with the chain. For example, with `--unsynced-period 3600s`, if no new block is observed for 1 hour, the node will transition to the "catching up" state.
 
 :::warning
 The unsynced period should generally be shorter than the contestation period to ensure safety. Setting it too large may cause the node to continue processing L2 transactions when it can no longer safely enforce them on L1.
 :::
 
 If not provided, the unsynced period defaults to half the contestation period, maintaining the safety property that an in-sync node always has sufficient time to react to on-chain events.
+
+With Blockfrost, the chain follower waits for a block to have at least one successor and polls at the network's average block interval once caught up. Block production gaps, polling and indexing delays contribute to the reported drift. A `60s` contestation period gives a default unsynced period of only `30s`, so even a node following the latest eligible block can reject `Init` with `RejectedInputBecauseUnsynced`. Use a longer contestation period for public testnets. Increasing only `--unsynced-period` reduces the time available to react during a contestation.
 
 :::info
 This option only applies when connected to a Cardano chain. In [offline mode](#offline-mode), there is no real chain to sync with, so the node is always considered in sync.
@@ -285,21 +302,25 @@ Anyone can submit a deposit transaction that targets a given head. Each deposit 
 
 For a deposit to be considered by the `hydra-node` the deadline must be further out than `now + DP`.
 
+`--deposit-period` must be a non-negative whole number of milliseconds, the precision the on-chain datum records. `--deposit-activation` must be non-negative, at any precision. `0s` is allowed for both: it removes the period margin or the extra maturation delay after the transaction's upper validity bound, respectively. A negative duration is rejected at startup, as is a negative deposit period observed in a head's datum.
+
 ### Deposit activation
 
 The deposit activation (DA) controls **only** how long a deposit must mature before it transitions from `Inactive` to `Active` and can be incremented into the head. It is independent from the deposit period and defaults to `3600s`.
+
+For short tests, set `--deposit-activation 60s` explicitly on every participant. Reducing `--contestation-period` or `--deposit-period` does not shorten the default one-hour activation delay. A recorded deposit remains inactive until it matures; `DepositActivated` signals that it becomes eligible for inclusion.
 
 ```
 hydra-node --deposit-activation 1800s
 ```
 
-The `hydra-node` picks the deadline `now + DA + 2 * DP` for any deposit transactions created through `POST /commit`. This splits the lifetime of a deposit into three independent windows:
+The `hydra-node` picks the deadline `now + DA + 2 * DP` for any deposit transactions created through `POST /commit`. The node measures maturity from the transaction's upper validity bound, which is later than drafting time. The lifecycle has three windows:
 
-- **maturity** (`DA`): time before the deposit becomes active,
-- **active** (`DP`): time during which the deposit can be incremented,
-- **recovery** (`DP`): time before the deadline during which the deposit can no longer be incremented but is not yet recoverable.
+- **Maturity**: until the upper validity bound plus `DA`.
+- **Active**: from maturity until `deadline - DP`.
+- **Expiry margin**: the final `DP` before the deadline, when the node stops proposing the deposit but recovery is not yet allowed.
 
-For example, with `--deposit-activation 1800s` and `--deposit-period 3600s`, a deposit is picked up after 30 minutes, can be incremented until 1.5 hours, and may be recovered by the user after 2.5 hours.
+For example, with `--deposit-activation 1800s` and `--deposit-period 3600s`, a deposit becomes active roughly 30 minutes after drafting, plus the upper-validity offset. It remains eligible until 1.5 hours after drafting and can be recovered after 2.5 hours. These are eligibility windows; actual settlement also requires all parties to agree and an increment to land on L1.
 
 Keeping the default `3600s` for both flags reproduces the previous behaviour where the deadline was `now + 3 * DP`. Like the deposit period, all nodes in a head should configure identical values.
 
@@ -310,7 +331,7 @@ See the [how-to](./how-to/incremental-commit) and [protocol documentation](./dev
 The `hydra-node` uses reference scripts to reduce transaction sizes driving the head's lifecycle. Specify the `--hydra-scripts-tx-id` to reference the correct scripts. The `hydra-node` will verify the availability of these scripts on-chain.
 
 :::important Alternative: use --network
-Since we pre-publish hydra scrips before each release, instead of specifying hydra-scripts using `--hydra-scripts-tx-id`, you can use `--network` together with the network name you would like to run your hydra-node on (e.g. `--network preview`).
+Use `--network preview`, `--network preprod`, or `--network mainnet` to select the scripts published for your Hydra release. This selects script transaction IDs only. Also set the chain connection to the matching network: `--testnet-magic 2`, `--testnet-magic 1`, or `--mainnet`, respectively. In YAML, set `chain.backend.testnet-magic` or `chain.backend.mainnet`.
 :::
 
 :::warning
@@ -347,11 +368,12 @@ hydra-node publish-scripts \
   --cardano-signing-key cardano.sk
 ```
 
-You can also use blockfrost for script publishing. On top of providing cardano signing key you need to provide a path to the file containing the blockfrost [project id](https://blockfrost.dev/overview/getting-started#creating-first-project).
+You can also use blockfrost for script publishing. On top of providing cardano signing key you need to provide a path to the file containing the blockfrost [project id](https://blockfrost.dev/overview/getting-started#creating-first-project) and the base URL of the API, as described in [Through Blockfrost](#through-blockfrost).
 
 ```shell
 hydra-node publish-scripts \
   --blockfrost /path/to/blockfrost-project.txt \
+  --blockfrost-url https://cardano-preprod.blockfrost.io \
   --cardano-signing-key cardano.sk
 ```
 
@@ -373,7 +395,9 @@ Many protocol parameters are irrelevant in the Hydra context (eg, there is no tr
 
 ### Fuel vs funds
 
-Transactions driving the head lifecycle (`Init`, `Close`, etc) must be submitted to layer 1 and hence incur costs. Any UTXO owned by the `--cardano-signing-key` provided to the `hydra-node` can be used to pay fees or serve as collateral for these transactions. We refer to this as **fuel**.
+Transactions driving the head lifecycle (`Init`, `Close`, etc) must be submitted to layer 1 and hence incur costs. The node uses the largest ada-only UTXO owned by its `--cardano-signing-key` to pay fees and serve as collateral. It also selects the `Init` seed from ada-only UTXOs. We refer to these outputs as **fuel**. Token-bearing outputs remain in the wallet but are not selected as fuel, because the node does not construct a collateral return.
+
+Keep at least one ada-only UTXO with enough ada for the transaction and its change output. Without one, `Init` reports `NoSeedInput` and fee balancing reports `NoFuelUTXOFound`. `publish-scripts` spends the wallet's UTXOs and consolidates change, including any tokens. If you use the same wallet for publishing and running the node, send a separate ada-only output to it afterwards or use an ada-only wallet for publishing.
 
 Consequently, sending some ada to the address of this 'internal wallet' is required. To get the address for the Cardano keys as generated above, one can use, for example, the `cardano-cli`:
 
@@ -409,17 +433,30 @@ To specify how to connect to the local `cardano-node`, use `--node-socket` and `
 ```shell
 hydra-node \
   --testnet-magic 42 \
-  --node-socket devnet/node.socket \
+  --node-socket devnet/node.socket
 ```
 
 #### Through Blockfrost
 
-If you decide to use `Blockfrost` service then hydra-node is started with provided path to the blockfrost [project file](https://blockfrost.dev/overview/getting-started#creating-first-project). Underlying Cardano network is then determined using the blockfrost project file so you should not specify `--mainnet` or `--testnet-magic` arguments:
+If you decide to use `Blockfrost` service then hydra-node is started with provided path to the blockfrost [project file](https://blockfrost.dev/overview/getting-started#creating-first-project) and the base URL of the API, without the `/api/v0` suffix. For Blockfrost itself the URL is `https://cardano-<network>.blockfrost.io`, where `<network>` is `mainnet`, `preprod` or `preview`. The whole content of the project file is sent in the `project_id` header, so a Blockfrost project id, which starts with the network name, is used as it is. Underlying Cardano network is then determined by what the service serves so you should not specify `--mainnet` or `--testnet-magic` arguments:
 
 ```shell
 hydra-node \
   --blockfrost blockfrost-project.txt \
+  --blockfrost-url https://cardano-preprod.blockfrost.io
 ```
+
+In a YAML configuration file, set `project-path` and `base-url` under `chain.backend` with `mode: blockfrost`. With `--config`, `--blockfrost` or `--blockfrost-url` on the command line replaces only that one value from the file. Without `--config`, `--blockfrost-url` alone uses the project file `blockfrost-project.txt`. The node fails at startup if neither the command line nor the configuration file gives a base URL.
+
+To use another service that implements the Blockfrost API (a hosted endpoint, [Dolos](https://github.com/txpipe/dolos) or [Dingo](https://github.com/blinklabs-io/dingo)), give its base URL instead. The project file then contains the project id or API key the service expects:
+
+```shell
+hydra-node \
+  --blockfrost blockfrost-project.txt \
+  --blockfrost-url https://cardano-preprod.blockfrost-m1.dmtr.host
+```
+
+The service must answer the endpoints the Blockfrost chain backend uses, including `/blocks/{hash}/next`, `/blocks/{hash}/txs/cbor`, `/network/eras` and `/pools`.
 
 :::info
 The `hydra-node` is compatible with the Cardano `mainnet` network, and can consequently operate using **real funds**. Please be sure to read the [known issues](/docs/known-issues) to fully understand the limitations and consequences of running Hydra nodes on mainnet. To choose `mainnet`, use `--mainnet` instead of `--testnet-magic`.
@@ -471,6 +508,9 @@ hydra-node \
   --ledger-protocol-parameters hydra-cluster/config/protocol-parameters.json
 ```
 
+Offline mode first opens an empty head, then simulates depositing the initial
+UTxO. Wait for `CommitFinalized` before spending those outputs.
+
 As the node is not connected to a real network, genesis parameters that normally influence things like time-based transaction validation cannot be fetched and are set to defaults. To configure block times, set `--ledger-genesis` to a Shelley genesis file similar to the [shelley-genesis.json](https://book.world.dev.cardano.org/environments/mainnet/shelley-genesis.json).
 
 ### API server
@@ -503,6 +543,7 @@ The response mirrors the YAML config file format (kebab-case keys, same hierarch
   "listen": "127.0.0.1:5001",
   "api-host": "127.0.0.1",
   "api-port": 4001,
+  "monitoring-host": "127.0.0.1",
   "quiet": false,
   "hydra-signing-key": "/abs/path/to/alice.sk",
   "hydra-verification-keys": ["/abs/path/to/bob.vk"],
@@ -540,13 +581,14 @@ The response exposes **absolute filesystem paths** to signing keys, sockets, and
 
 Since switching to the [`etcd`-backed network configuration](https://github.com/cardano-scaling/hydra/pull/1854), the system is more resiliant to nodes going offline.
 
-By default, the network stack keeps **1000** messages which other nodes may be picking up after being offline.
+By default, etcd compaction retains **1000 revisions**. A revision can contain a batch of Hydra messages, so this is not a fixed message count or offline duration.
 
-You can override this by setting the relevant `etcd` [environment variables](https://etcd.io/docs/v3.4/op-guide/configuration/). For example, to configure retention of 7 days worth of network messages, in the call to running hydra-node, you can define:
+You can override this by setting the relevant `etcd` [environment variables](https://etcd.io/docs/v3.6/op-guide/configuration/). For example, to configure retention of 7 days worth of network messages, in the call to running hydra-node, you can define:
 
 ```
-ETCD_AUTO_COMPACTION_MODE=periodic
-ETCD_AUTO_COMPACTION_RETENTION=168h
+export ETCD_AUTO_COMPACTION_MODE=periodic
+export ETCD_AUTO_COMPACTION_RETENTION=168h
+hydra-node --config alice.yaml
 ```
 
 ### Network protocol version and upgrades
@@ -568,7 +610,7 @@ shares cores with other latency-sensitive processes (such as cardano-node), the
 pool size can be bounded via the environment:
 
 ```
-RAYON_NUM_THREADS=2
+export RAYON_NUM_THREADS=2
 ```
 
 This trades some per-snapshot signing latency on large UTxO sets for less
