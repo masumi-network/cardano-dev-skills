@@ -32,7 +32,36 @@
 // ExUnit budgets, validity interval, size, and the full UTxO validation
 // rules enforced by the ledger package — before admitting it. Transactions
 // outside their validity interval relative to the current tip are rejected
-// at submission time rather than held until expiry.
+// at submission time rather than held until expiry. From Conway on,
+// admission first applies the all-inputs-spent check of the ledger's MEMPOOL
+// rule: a transaction none of whose spending inputs is in the pool's UTxO
+// view (the ledger's, less the inputs pending transactions spend, plus the
+// outputs they create) is rejected with that check's failure alone, as the
+// reference node reports it, rather than with the UTxO rules' failures. The
+// rule's other check, which rejects votes by unelected committee members
+// below protocol version 11, is not applied. Revalidation of pooled
+// transactions applies the UTxO rules alone.
+//
+// Admission also records what a transaction counts against a block besides
+// its bytes, as the reference mempool measures it: the execution units its
+// redeemers declare and, from Conway on, the size of the reference scripts
+// at its inputs and reference inputs. Both are fixed for the transaction's
+// life in the pool, so they are measured once, from the outputs admission
+// reads for its verdict.
+//
+// # Revalidation
+//
+// Chain updates revalidate the whole pool against one ledger snapshot, a
+// burst of queued updates sharing one rebuild, and drop transactions that are
+// confirmed, spend consumed inputs, or have left their validity interval. The
+// chain announces a block before the ledger applies it, so that revalidation
+// can overlap the application and find its snapshot superseded. When the
+// validator implements TxValidationSettledProvider, as LedgerState does, the
+// rebuild is retried as soon as the ledger publishes the new state, unless
+// further updates are queued to rebuild, so a transaction the update
+// invalidates leaves the pool (with a remove event) without waiting for the
+// failure cooldown. A validator without it, and any other revalidation
+// failure, waits out the cooldown, during which chain updates do not rebuild.
 //
 // # Eviction and watermarks
 //
@@ -43,6 +72,9 @@
 //     disables eviction entirely
 //   - RejectionWatermark — above this fill level, new submissions are
 //     rejected outright
+//
+// Fill level charges each pending transaction its CBOR plus the CBOR of the
+// decoded outputs the UTxO overlay keeps for it, since decoding copies them.
 //
 // When eviction is enabled, it is FIFO/oldest-first rather than priority-
 // based. With the default configuration, Dingo instead applies backpressure at

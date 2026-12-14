@@ -12,28 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package leios implements the CIP-0164 stake-truncated voting committee,
+// Package leios implements the Dijkstra top-N voting committee,
 // stake-quorum vote tallying, and endorser-block certificate construction
 // and validation.
 //
-// Voting committees are computed deterministically from the active stake
-// distribution. The normal CIP-0164 construction orders pools by stake
-// descending and selects a prefix through the cumulative-stake coverage target
-// (the Dijkstra CommitteeStakeCoverage protocol parameter, sigma_c). The
-// interoperable Musashi prototype construction instead includes every
-// non-zero-stake pool and orders them by stake ascending. Both constructions
-// break equal-stake ties by pool key hash ascending and assign voter_id from
-// the pool's position in the resulting order.
+// Voting committees are computed deterministically from the mark stake
+// snapshot. Pools are ordered by stake descending, with pool key hash
+// ascending as the tie-breaker, and the first LeiosCommitteeSize pools are
+// selected. Registered zero-stake pools remain candidates and can occupy a
+// seat when the configured size exceeds the number of positive-stake pools.
+// Voter IDs follow the selected order.
 //
 // Votes carry a BLS12-381 MinSig signature (48-byte signatures in G1,
 // 96-byte public keys in G2). Normal votes sign the slot and endorser-block
-// hash; Musashi prototype votes sign the hash of the ranking block that
-// announced the endorser block. Collected votes meet quorum when their combined
-// stake is at least the QuorumStakeThreshold protocol parameter (tau) times
-// total active stake. Quorum produces a certificate of the signers bitfield
-// plus one aggregated BLS signature.
+// hash; Musashi prototype votes sign the bare hash bytes of the ranking block
+// that announced the endorser block. Collected votes meet quorum when their
+// combined stake is at least the QuorumStakeThreshold protocol parameter
+// (tau) times total active stake. Quorum produces a certificate of the
+// signers bitfield plus one aggregated BLS signature.
 //
-// All state is in-memory: the committee is a pure function of the persisted
-// stake snapshots and is recomputed on demand; votes live in a TTL-bounded
-// store.
+// A manager retains the newest election it emitted a local vote in, its
+// announcing ranking-block hash and voted seats. This bounded signing
+// history survives rollback and TTL cleanup: the manager never emits a
+// competing announcement in that election or returns to an earlier one.
+// Multiple configured keys may still vote for distinct seats of the same
+// announcement.
+//
+// Committees are recomputed from persisted stake snapshots; collected votes
+// live in a TTL-bounded memory store. A configured LocalVoteSafetyStore
+// additionally reserves a durable floor before local signing. Its history
+// belongs to a network genesis and BLS credential and survives rollback and
+// manager
+// reconstruction; persistence failure prevents local signing when configured.
+// Node composition configures a store; nil is the in-memory test seam.
 package leios
