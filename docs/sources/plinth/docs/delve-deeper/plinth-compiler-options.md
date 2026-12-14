@@ -18,6 +18,7 @@ For each boolean option, you can add a `no-` prefix to switch it off, such as `n
 |Option|Value Type|Default|Description|
 |-|-|-|-|
 |`apply-to-case`|Bool|True|Run the apply-to-case pass, turning multi-argument applications into case-constr form.|
+|`builtin-semantics-variant`|BuiltinSemanticsVariant DefaultFun|DefaultFunSemanticsVariantG|The builtin semantics variant to compile for: A, B, C, D, E, F, G.|
 |`certified-opts-only`|Bool|False|Run only those optimisation passes which are certified to preserve the functional behavior of the original program.|
 |`certify`|Maybe [Char]||Produce Agda certificate projects for compiled programs. This certificate provides evidence that the compiler optimizations have preserved the functional behavior of the original program. Currently, this is only supported for the UPLC compilation pipeline. When used without a value, certificates are placed next to source files. When given a directory path (certify=DIR), all certificates are placed there.|
 |`conservative-optimisation`|Bool|False|When conservative optimisation is used, only the optimisations that never make the program worse (in terms of cost or size) are employed. Implies `no-relaxed-float-in`, `no-inline-constants`, `no-inline-fix`, `no-simplifier-evaluate-builtins`, and `preserve-logging`.|
@@ -32,6 +33,7 @@ For each boolean option, you can add a `no-` prefix to switch it off, such as `n
 |`dump-pir`|Bool|False|Dump Plutus IR|
 |`dump-tplc`|Bool|False|Dump Typed Plutus Core|
 |`dump-uplc`|Bool|False|Dump Untyped Plutus Core|
+|`force-timings`|Bool|False|Fully evaluate each stage's result before its -ddump-timings timer stops.|
 |`hoist-polymorphic-builtins`|Bool|True|Run the hoist-polymorphic-builtins pass, reducing the number of forces.|
 |`inline-callsite-growth`|Int|5|Sets the inlining threshold for callsite inlining. 0 disables inlining a binding at a callsite if it increases the AST size; `n` allows inlining if the AST size grows by no more than `n`. Keep in mind that doing so does not mean the final program will be bigger, since inlining can often unlock further optimizations.|
 |`inline-constants`|Bool|True|Always inline constants. Inlining constants always reduces script costs slightly, but may increase script sizes if a large constant is used more than once. Implied by `no-conservative-optimisation`.|
@@ -53,7 +55,7 @@ For each boolean option, you can add a `no-` prefix to switch it off, such as `n
 |`simplifier-remove-dead-bindings`|Bool|True|Run a simplification pass that removes dead bindings|
 |`simplifier-unwrap-cancel`|Bool|True|Run a simplification pass that cancels unwrap/wrap pairs|
 |`strictify-bindings`|Bool|True|Run a simplification pass that makes bindings stricter|
-|`target-version`|Version|1.1.0|The target Plutus Core language version|
+|`target-version`|Version|1.2.0|The target Plutus Core language version|
 |`typecheck`|Bool|True|Perform type checking during compilation.|
 |`verbosity`|Verbosity|Quiet|Set logging verbosity level (0=Quiet, 1=Verbose, 2=Debug)|
 
